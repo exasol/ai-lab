@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""
+Experiment for https://github.com/exasol/ai-lab/issues/557
+
+Prepares everything needed to evaluate plugin-free SSM port forwarding for
+AI-Lab and runs a smoke test with aws-ssm-bridge:
+
+  preflight  check local tools, Python packages, free ports and AWS credentials
+  prepare    create IAM role + instance profile, key pair, a security group
+             WITHOUT inbound rules, launch an Ubuntu 24.04 instance and wait
+             until it is an online SSM managed node
+  forward    open 127.0.0.1:10022 -> 22 and 127.0.0.1:49494 -> 49494
+             (runs until Ctrl-C / SIGTERM)
+  smoke      run "forward" in a child process and verify: loopback binding,
+             host key against the EC2 console fingerprints, concurrent SSH,
+             HTTP on 49494, cleanup after SIGINT and SIGTERM, cleanup after a
+             local port conflict
+  status     show the prepared resources and the SSM ping status
+  cleanup    delete every AWS resource created by "prepare"
+  all        preflight + prepare + smoke
+
+Neither the AWS CLI nor the Session Manager plugin is used or required.
+Credentials, tokens and the private key are never printed. The private key
+and the state live in ~/.ai-lab-ssm-poc (mode 0700), never in the repository.
+
+Usage (in a separate Python 3.12 venv):
+  pip install boto3 aws-ssm-bridge==0.6.0
+  python prepare_ssm_poc.py all --profile dss_aws_tests --region eu-central-1
+  python prepare_ssm_poc.py cleanup --profile dss_aws_tests --region eu-central-1
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+
+STATE_DIR = Path.home() / ".ai-lab-ssm-poc"
+NAME_PREFIX = "ai-lab-ssm-poc"
+FORWARDS = [(10022, 22), (49494, 49494)]  # (local port, instance port)
+SSH_USER = "ubuntu"
+AMI_PARAMETER = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
+SSM_POLICY_ARN = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+PROJECT_TAG = {"Key": "exasol:project", "Value": "DataScienceSandbox"}
+POC_TAG = {"Key": "exasol:experiment", "Value": "ai-lab-557-ssm-forwarding"}
+
+# Stand-in for Jupyter: an HTTP server bound to the instance's loopback only,
+# so it is reachable exclusively through the SSM tunnel.
+USER_DATA = """#!/bin/bash
+mkdir -p /srv/poc && echo "ai-lab ssm poc ok" > /srv/poc/index.html
+cat > /etc/systemd/system/poc-http.service <<'EOF'
+[Unit]
+Description=AI-Lab SSM PoC HTTP stand-in for Jupyter
+After=network.target
+[Service]
+ExecStart=/usr/bin/python3 -m http.server 49494 --bind 127.0.0.1 --directory /srv/poc
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now poc-http.service
+"""
+
+RESULTS: list[tuple[str, bool, str]] = []
+
+
+# --------------------------------------------------------------------------- output helpers
+
+def info(msg: str) -> None:
+    print(f"[ .. ] {msg}", flush=True)
+
+
+def check(name: str, ok: bool, detail: str = "") -> bool:
+    RESULTS.append((name, ok, detail))
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}{' - ' + detail if detail else ''}", flush=True)
+    return ok
+
+
+def summary() -> int:
+    failed = [r for r in RESULTS if not r[1]]
+    print("\n==== summary ====")
+    for name, ok, detail in RESULTS:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}{' - ' + detail if detail else ''}")
+    print(f"{len(RESULTS) - len(failed)} passed, {len(failed)} failed")
+    return 1 if failed else 0
+
+
+def wait_for(what: str, probe: Callable[[], Any], timeout: float, interval: float = 5.0) -> Any:
+    deadline = time.monotonic() + timeout
+    while True:
+        result = probe()
+        if result:
+            return result
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"timed out after {timeout:.0f}s waiting for {what}")
+        time.sleep(interval)
+
+
+# --------------------------------------------------------------------------- state
+
+def state_file(region: str) -> Path:
+    return STATE_DIR / f"state-{region}.json"
+
+
+def load_state(region: str) -> dict[str, Any]:
+    path = state_file(region)
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def save_state(region: str, state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    path = state_file(region)
+    path.write_text(json.dumps(state, indent=2))
+    os.chmod(path, 0o600)
+
+
+# --------------------------------------------------------------------------- AWS helpers
+
+def aws_session(args: argparse.Namespace):
+    import boto3
+    return boto3.Session(profile_name=args.profile, region_name=args.region)
+
+
+def caller_identity(sess) -> dict[str, str]:
+    ident = sess.client("sts").get_caller_identity()
+    return {"account": ident["Account"], "arn": ident["Arn"]}
+
+
+def owner_from_arn(arn: str) -> str:
+    return arn.rsplit("/", 1)[-1][:64]
+
+
+def ssm_ping_status(sess, instance_id: str) -> str | None:
+    resp = sess.client("ssm").describe_instance_information(
+        Filters=[{"Key": "InstanceIds", "Values": [instance_id]}])
+    nodes = resp.get("InstanceInformationList", [])
+    return nodes[0]["PingStatus"] if nodes else None
+
+
+def active_sessions(sess, instance_id: str) -> list[str]:
+    resp = sess.client("ssm").describe_sessions(
+        State="Active", Filters=[{"key": "Target", "value": instance_id}])
+    return [s["SessionId"] for s in resp.get("Sessions", [])]
+
+
+def host_key_alias(state: dict[str, Any]) -> str:
+    # Per-instance identity instead of a shared "127.0.0.1" entry (see #560).
+    return f"ai-lab-{state['account']}-{state['region']}-{state['instance_id']}"
+
+
+# --------------------------------------------------------------------------- local helpers
+
+def port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def listeners_on(port: int) -> list[str] | None:
+    """Local addresses listening on the port, via 'ss'; None if ss is unavailable."""
+    if not shutil.which("ss"):
+        return None
+    out = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True).stdout
+    addrs = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[3].rsplit(":", 1)[-1] == str(port):
+            addrs.append(parts[3])
+    return addrs
+
+
+def ssh_fingerprint(key_b64: str) -> str:
+    digest = hashlib.sha256(base64.b64decode(key_b64)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def console_fingerprints(sess, instance_id: str) -> set[str]:
+    out = sess.client("ec2").get_console_output(InstanceId=instance_id, Latest=True).get("Output", "")
+    m = re.search(r"-----BEGIN SSH HOST KEY FINGERPRINTS-----(.*?)-----END SSH HOST KEY FINGERPRINTS-----",
+                  out, re.S)
+    return set(re.findall(r"SHA256:[A-Za-z0-9+/]+", m.group(1))) if m else set()
+
+
+# --------------------------------------------------------------------------- preflight
+
+def cmd_preflight(args: argparse.Namespace) -> bool:
+    ok = True
+    ok &= check("python >= 3.12", sys.version_info >= (3, 12), sys.version.split()[0])
+    for tool in ("session-manager-plugin", "aws"):
+        path = shutil.which(tool)
+        ok &= check(f"'{tool}' not on PATH", path is None, path or "")
+    for tool in ("ssh", "ssh-keyscan"):
+        ok &= check(f"'{tool}' available", shutil.which(tool) is not None)
+    for mod in ("boto3", "aws_ssm_bridge"):
+        try:
+            m = __import__(mod)
+            check(f"python package {mod}", True, getattr(m, "__version__", "?"))
+        except ImportError as e:
+            ok &= check(f"python package {mod}", False, f"pip install {mod.replace('_', '-')} ({e})")
+    try:
+        import pyssm_client  # noqa: F401
+        info("pyssm-client is installed (only needed for the manual comparison; it lacks KMS support)")
+    except ImportError:
+        info("pyssm-client not installed (optional, for the manual comparison)")
+    try:
+        libc = os.confstr("CS_GNU_LIBC_VERSION") or ""
+    except (AttributeError, ValueError, OSError):
+        libc = ""
+    info(f"platform: {sys.platform} {os.uname().machine if hasattr(os, 'uname') else ''} {libc} "
+         "(aws-ssm-bridge wheels: manylinux_2_39 x86_64, macOS arm64, Windows x86_64)")
+    state = load_state(args.region)
+    for local, _ in FORWARDS:
+        ok &= check(f"local port {local} free", port_free(local))
+    try:
+        ident = caller_identity(aws_session(args))
+        check("AWS credentials (sts:GetCallerIdentity)", True, f"account {ident['account']}, {ident['arn']}")
+    except Exception as e:  # noqa: BLE001
+        ok &= check("AWS credentials (sts:GetCallerIdentity)", False, type(e).__name__)
+    if state:
+        info(f"existing state found: {state_file(args.region)}")
+    return bool(ok)
+
+
+# --------------------------------------------------------------------------- prepare
+
+def ensure_role(sess, state: dict[str, Any], owner: str) -> None:
+    iam = sess.client("iam")
+    name = state.setdefault("role_name", f"{NAME_PREFIX}-{owner}"[:64])
+    trust = {"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+    try:
+        iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust),
+                        Description="AI-Lab #557 SSM forwarding experiment", Tags=[PROJECT_TAG, POC_TAG])
+        info(f"created IAM role {name}")
+    except iam.exceptions.EntityAlreadyExistsException:
+        info(f"IAM role {name} exists")
+    iam.attach_role_policy(RoleName=name, PolicyArn=SSM_POLICY_ARN)
+    try:
+        iam.create_instance_profile(InstanceProfileName=name, Tags=[PROJECT_TAG, POC_TAG])
+        info(f"created instance profile {name}")
+    except iam.exceptions.EntityAlreadyExistsException:
+        pass
+    roles = iam.get_instance_profile(InstanceProfileName=name)["InstanceProfile"]["Roles"]
+    if not any(r["RoleName"] == name for r in roles):
+        iam.add_role_to_instance_profile(InstanceProfileName=name, RoleName=name)
+    state["instance_profile"] = name
+
+
+def cmd_prepare(args: argparse.Namespace) -> bool:
+    sess = aws_session(args)
+    ec2 = sess.client("ec2")
+    ident = caller_identity(sess)
+    owner = owner_from_arn(ident["arn"])
+    state = load_state(args.region)
+    state.update({"region": args.region, "profile": args.profile, "account": ident["account"]})
+
+    if state.get("instance_id"):
+        r = ec2.describe_instances(InstanceIds=[state["instance_id"]])["Reservations"]
+        st = r[0]["Instances"][0]["State"]["Name"] if r else "gone"
+        if st in ("pending", "running"):
+            info(f"reusing instance {state['instance_id']} ({st})")
+        else:
+            info(f"previous instance is {st}; launching a new one")
+            state.pop("instance_id")
+
+    ensure_role(sess, state, owner)
+    save_state(args.region, state)
+
+    if not state.get("key_name"):
+        key_name = f"{NAME_PREFIX}-{owner}-{int(time.time())}"
+        key = ec2.create_key_pair(KeyName=key_name, KeyType="ed25519", TagSpecifications=[
+            {"ResourceType": "key-pair", "Tags": [PROJECT_TAG, POC_TAG]}])
+        STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+        key_path = STATE_DIR / f"{key_name}.pem"
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(key["KeyMaterial"])
+        state.update({"key_name": key_name, "key_file": str(key_path)})
+        save_state(args.region, state)
+        info(f"created key pair {key_name} (private key mode 0600 in {STATE_DIR})")
+
+    if args.subnet_id:
+        vpc_id = ec2.describe_subnets(SubnetIds=[args.subnet_id])["Subnets"][0]["VpcId"]
+    else:
+        vpcs = ec2.describe_vpcs(Filters=[{"Name": "isDefault", "Values": ["true"]}])["Vpcs"]
+        if not vpcs:
+            raise SystemExit("no default VPC in this region; pass --subnet-id of a subnet with outbound "
+                             "internet access (public IP or NAT) or SSM VPC endpoints")
+        vpc_id = vpcs[0]["VpcId"]
+
+    if not state.get("security_group_id"):
+        sg = ec2.create_security_group(
+            GroupName=f"{NAME_PREFIX}-{owner}-{int(time.time())}", VpcId=vpc_id,
+            Description="AI-Lab #557 SSM PoC - no inbound rules",
+            TagSpecifications=[{"ResourceType": "security-group", "Tags": [PROJECT_TAG, POC_TAG]}])
+        state["security_group_id"] = sg["GroupId"]
+        save_state(args.region, state)
+        info(f"created security group {sg['GroupId']} (no inbound rules, default outbound)")
+    perms = ec2.describe_security_groups(GroupIds=[state["security_group_id"]])["SecurityGroups"][0]
+    check("security group has zero inbound rules", not perms["IpPermissions"])
+
+    if not state.get("instance_id"):
+        ami = sess.client("ssm").get_parameter(Name=AMI_PARAMETER)["Parameter"]["Value"]
+        launch: dict[str, Any] = dict(
+            ImageId=ami, InstanceType=args.instance_type, MinCount=1, MaxCount=1,
+            KeyName=state["key_name"], UserData=USER_DATA,
+            IamInstanceProfile={"Name": state["instance_profile"]},
+            MetadataOptions={"HttpTokens": "required", "HttpEndpoint": "enabled"},
+            TagSpecifications=[{"ResourceType": "instance", "Tags": [
+                PROJECT_TAG, POC_TAG, {"Key": "exasol:owner", "Value": owner},
+                {"Key": "Name", "Value": f"{NAME_PREFIX}-{owner}"}]}])
+        if args.subnet_id:
+            launch["NetworkInterfaces"] = [{"DeviceIndex": 0, "SubnetId": args.subnet_id,
+                                            "Groups": [state["security_group_id"]],
+                                            "AssociatePublicIpAddress": True}]
+        else:
+            launch["SecurityGroupIds"] = [state["security_group_id"]]
+
+        def try_launch():
+            try:
+                return ec2.run_instances(**launch)["Instances"][0]["InstanceId"]
+            except ec2.exceptions.ClientError as e:
+                if "instance profile" in str(e).lower():  # IAM propagation delay
+                    info("instance profile not yet visible to EC2, retrying")
+                    return None
+                raise
+        state["instance_id"] = wait_for("instance profile propagation", try_launch, 120, 10)
+        state["ami_id"] = ami
+        save_state(args.region, state)
+        info(f"launched {state['instance_id']} ({args.instance_type}, {ami})")
+
+    iid = state["instance_id"]
+    ec2.get_waiter("instance_running").wait(InstanceIds=[iid])
+    check("instance running", True, iid)
+    try:
+        wait_for("SSM managed node to be Online", lambda: ssm_ping_status(sess, iid) == "Online", 600, 10)
+        check("SSM managed node online", True)
+    except TimeoutError as e:
+        check("SSM managed node online", False,
+              f"{e}; check the instance profile, SSM Agent and outbound access to ssm/ssmmessages/ec2messages")
+        return False
+    try:
+        fps = wait_for("SSH host key fingerprints in the console output",
+                       lambda: console_fingerprints(sess, iid), 600, 20)
+        state["host_key_fingerprints"] = sorted(fps)
+        save_state(args.region, state)
+        check("host key fingerprints from EC2 console output", True, f"{len(fps)} keys")
+    except TimeoutError as e:
+        check("host key fingerprints from EC2 console output", False, str(e))
+    info(f"state: {state_file(args.region)}")
+    return True
+
+
+# --------------------------------------------------------------------------- forward
+
+async def run_forwards(instance_id: str, region: str) -> int:
+    import aws_ssm_bridge as ssm
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    forwarders: list[Any] = []
+    sessions: list[Any] = []
+    tasks: list[asyncio.Task] = []
+    rc = 0
+    try:
+        mgr = await ssm.SessionManager.new(region=region)
+        for local, remote in FORWARDS:
+            try:
+                fwd = await ssm.PortForwarder.bind(f"127.0.0.1:{local}")
+            except Exception as e:  # noqa: BLE001
+                print(f"ERROR cannot listen on 127.0.0.1:{local}: {type(e).__name__}: {e}", flush=True)
+                return 2
+            forwarders.append(fwd)
+            sess = await mgr.start_port_forward(instance_id, remote, reason="ai-lab #557 ssm poc")
+            sessions.append(sess)
+            await asyncio.wait_for(sess.wait_ready(), 60)
+            print(f"FORWARD {fwd.address} -> {instance_id}:{remote} session={sess.id} "
+                  f"encrypted={sess.is_encrypted} agent={sess.agent_version}", flush=True)
+            tasks.append(asyncio.create_task(fwd.forward(sess)))
+        print("READY", flush=True)
+        stopper = asyncio.create_task(stop.wait())
+        done, _ = await asyncio.wait([*tasks, stopper], return_when=asyncio.FIRST_COMPLETED)
+        if stopper not in done:
+            print("ERROR a forward ended unexpectedly", flush=True)
+            rc = 3
+    except Exception as e:  # noqa: BLE001
+        print(f"ERROR forwarding failed: {type(e).__name__}: {e}", flush=True)
+        rc = 1
+    finally:
+        for t in tasks:
+            t.cancel()
+        for f in forwarders:
+            f.stop()
+        for s in sessions:
+            try:
+                await asyncio.wait_for(s.terminate(), 20)
+            except Exception as e:  # noqa: BLE001
+                print(f"ERROR could not terminate session {s.id}: {type(e).__name__}", flush=True)
+                rc = rc or 4
+        print("CLOSED", flush=True)
+    return rc
+
+
+def cmd_forward(args: argparse.Namespace) -> int:
+    state = load_state(args.region)
+    if not state.get("instance_id"):
+        raise SystemExit("run 'prepare' first")
+    if args.profile:
+        os.environ["AWS_PROFILE"] = args.profile  # aws-ssm-bridge has no profile parameter
+    os.environ.setdefault("AWS_REGION", args.region)
+    return asyncio.run(run_forwards(state["instance_id"], args.region))
+
+
+# --------------------------------------------------------------------------- smoke test
+
+class Child:
+    """Runs 'forward' in a subprocess and collects its output lines."""
+
+    def __init__(self, args: argparse.Namespace):
+        cmd = [sys.executable, "-u", __file__, "forward", "--region", args.region]
+        if args.profile:
+            cmd += ["--profile", args.profile]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.lines: queue.Queue[str] = queue.Queue()
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        assert self.proc.stdout
+        for line in self.proc.stdout:
+            print(f"      | {line.rstrip()}", flush=True)
+            self.lines.put(line.strip())
+        self.lines.put("<EOF>")
+
+    def wait_line(self, prefixes: tuple[str, ...], timeout: float) -> str | None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                line = self.lines.get(timeout=1)
+            except queue.Empty:
+                continue
+            if line == "<EOF>" or line.startswith(prefixes):
+                return line
+        return None
+
+    def stop(self, sig: int, timeout: float = 60) -> int | None:
+        if self.proc.poll() is None:
+            self.proc.send_signal(sig)
+        try:
+            return self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            return None
+
+
+def verify_released(sess, iid: str, label: str) -> None:
+    check(f"{label}: local ports released", all(port_free(p) for p, _ in FORWARDS))
+    try:
+        wait_for("no active SSM sessions", lambda: not active_sessions(sess, iid), 90, 5)
+        check(f"{label}: no active SSM sessions", True)
+    except TimeoutError:
+        check(f"{label}: no active SSM sessions", False, ", ".join(active_sessions(sess, iid)))
+
+
+def ssh_cmd(state: dict[str, Any], known_hosts: Path, remote: str) -> list[str]:
+    return ["ssh", "-i", state["key_file"], "-p", str(FORWARDS[0][0]),
+            "-o", f"HostKeyAlias={host_key_alias(state)}", "-o", f"UserKnownHostsFile={known_hosts}",
+            "-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+            "-o", "IdentitiesOnly=yes", f"{SSH_USER}@127.0.0.1", remote]
+
+
+def enroll_host_key(state: dict[str, Any], known_hosts: Path) -> bool:
+    """Trusted first use: accept only keys matching the fingerprints EC2 reported."""
+    expected = set(state.get("host_key_fingerprints", []))
+    if not expected:
+        return check("host key verified against EC2 console fingerprints", False, "no fingerprints recorded")
+    scan = subprocess.run(["ssh-keyscan", "-p", str(FORWARDS[0][0]), "-T", "20", "127.0.0.1"],
+                          capture_output=True, text=True)
+    entries = [line.split() for line in scan.stdout.splitlines() if line and not line.startswith("#")]
+    trusted = [(t, k) for _, t, k, *_ in entries if ssh_fingerprint(k) in expected]
+    if not check("host key verified against EC2 console fingerprints", bool(trusted),
+                 f"{len(trusted)}/{len(entries)} scanned keys match"):
+        return False
+    known_hosts.write_text("".join(f"{host_key_alias(state)} {t} {k}\n" for t, k in trusted))
+    os.chmod(known_hosts, 0o600)
+    return True
+
+
+def cmd_smoke(args: argparse.Namespace) -> bool:
+    sess = aws_session(args)
+    state = load_state(args.region)
+    iid = state.get("instance_id")
+    if not iid:
+        raise SystemExit("run 'prepare' first")
+    check("SSM managed node online", ssm_ping_status(sess, iid) == "Online")
+
+    # 1. forwards up, functional checks, then SIGINT
+    info("starting forwards (child process)")
+    child = Child(args)
+    if child.wait_line(("READY", "ERROR"), 120) != "READY":
+        check("both forwards ready", False)
+        child.stop(signal.SIGINT)
+        return False
+    check("both forwards ready", True)
+
+    for local, _ in FORWARDS:
+        addrs = listeners_on(local)
+        if addrs is None:
+            info("'ss' not available - loopback check skipped")
+        else:
+            check(f"port {local} bound to loopback only",
+                  bool(addrs) and all(a.startswith(("127.0.0.1:", "[::1]:")) for a in addrs), ", ".join(addrs))
+
+    known_hosts = STATE_DIR / "known_hosts"
+    if enroll_host_key(state, known_hosts):
+        r = subprocess.run(ssh_cmd(state, known_hosts, "hostname"), capture_output=True, text=True)
+        check("ssh via 127.0.0.1:10022 with per-instance HostKeyAlias", r.returncode == 0,
+              r.stdout.strip() or r.stderr.strip()[-200:])
+        with ThreadPoolExecutor(5) as pool:
+            codes = list(pool.map(lambda _: subprocess.run(ssh_cmd(state, known_hosts, "true"),
+                                                           capture_output=True).returncode, range(5)))
+        check("5 concurrent ssh connections", codes == [0] * 5, str(codes))
+        bad = known_hosts.with_name("known_hosts.wrong")
+        bad.write_text(f"{host_key_alias(state)} ssh-ed25519 "
+                       "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")
+        os.chmod(bad, 0o600)
+        r = subprocess.run(ssh_cmd(state, bad, "true"), capture_output=True, text=True)
+        check("unexpected host key is rejected", r.returncode != 0)
+        bad.unlink()
+
+    import urllib.request
+
+    def http_get(_: int) -> bool:
+        with urllib.request.urlopen(f"http://127.0.0.1:{FORWARDS[1][0]}/", timeout=20) as resp:
+            return b"ai-lab ssm poc ok" in resp.read()
+    try:
+        with ThreadPoolExecutor(5) as pool:
+            oks = list(pool.map(http_get, range(10)))
+        check("10 HTTP requests via 127.0.0.1:49494 (5 concurrent)", all(oks))
+    except Exception as e:  # noqa: BLE001
+        check("10 HTTP requests via 127.0.0.1:49494 (5 concurrent)", False, f"{type(e).__name__}: {e}")
+
+    rc = child.stop(signal.SIGINT)
+    check("SIGINT: forward process exits cleanly", rc == 0, f"exit code {rc}")
+    verify_released(sess, iid, "after SIGINT")
+
+    # 2. SIGTERM
+    child = Child(args)
+    if child.wait_line(("READY", "ERROR"), 120) == "READY":
+        rc = child.stop(signal.SIGTERM)
+        check("SIGTERM: forward process exits cleanly", rc == 0, f"exit code {rc}")
+        verify_released(sess, iid, "after SIGTERM")
+    else:
+        child.stop(signal.SIGINT)
+        check("SIGTERM scenario started", False)
+
+    # 3. local port conflict on the second forward -> partial startup failure
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", FORWARDS[1][0]))
+    blocker.listen()
+    try:
+        child = Child(args)
+        line = child.wait_line(("READY", "ERROR"), 120)
+        check("port conflict reported clearly", bool(line and line.startswith("ERROR cannot listen")), line or "")
+        rc = child.stop(signal.SIGINT)
+        check("port conflict: non-zero exit", rc not in (0, None), f"exit code {rc}")
+    finally:
+        blocker.close()
+    verify_released(sess, iid, "after port conflict")
+    info("manual follow-ups: KMS-encrypted sessions, credential expiry, kill -9, pyssm-client comparison")
+    return True
+
+
+# --------------------------------------------------------------------------- status / cleanup
+
+def cmd_status(args: argparse.Namespace) -> bool:
+    state = load_state(args.region)
+    if not state:
+        info("no state - nothing prepared")
+        return True
+    print(json.dumps({k: v for k, v in state.items()}, indent=2))
+    if state.get("instance_id"):
+        sess = aws_session(args)
+        info(f"SSM ping status: {ssm_ping_status(sess, state['instance_id'])}")
+        info(f"active sessions: {active_sessions(sess, state['instance_id'])}")
+        info("manual ssh while 'forward' runs:\n  " + " ".join(
+            ssh_cmd(state, STATE_DIR / "known_hosts", "")).strip())
+    return True
+
+
+def cmd_cleanup(args: argparse.Namespace) -> bool:
+    state = load_state(args.region)
+    if not state:
+        info("no state - nothing to clean up")
+        return True
+    sess = aws_session(args)
+    ec2, iam, ssm = sess.client("ec2"), sess.client("iam"), sess.client("ssm")
+
+    def attempt(what: str, fn: Callable[[], Any]) -> None:
+        try:
+            fn()
+            info(f"deleted {what}")
+        except Exception as e:  # noqa: BLE001
+            info(f"could not delete {what}: {type(e).__name__}: {e}")
+
+    iid = state.get("instance_id")
+    if iid:
+        for sid in active_sessions(sess, iid):
+            attempt(f"session {sid}", lambda sid=sid: ssm.terminate_session(SessionId=sid))
+        attempt(f"instance {iid}", lambda: ec2.terminate_instances(InstanceIds=[iid]))
+        info("waiting for instance termination")
+        ec2.get_waiter("instance_terminated").wait(InstanceIds=[iid])
+    if state.get("security_group_id"):
+        sg = state["security_group_id"]
+        attempt(f"security group {sg}", lambda: wait_for(
+            "security group deletion", lambda: _delete_sg(ec2, sg), 180, 10))
+    if state.get("key_name"):
+        attempt(f"key pair {state['key_name']}", lambda: ec2.delete_key_pair(KeyName=state["key_name"]))
+    for path in (state.get("key_file"), str(STATE_DIR / "known_hosts")):
+        if path and Path(path).exists():
+            Path(path).unlink()
+    if state.get("role_name"):
+        name = state["role_name"]
+        attempt(f"role from instance profile {name}",
+                lambda: iam.remove_role_from_instance_profile(InstanceProfileName=name, RoleName=name))
+        attempt(f"instance profile {name}", lambda: iam.delete_instance_profile(InstanceProfileName=name))
+        attempt(f"policy attachment of {name}", lambda: iam.detach_role_policy(RoleName=name, PolicyArn=SSM_POLICY_ARN))
+        attempt(f"IAM role {name}", lambda: iam.delete_role(RoleName=name))
+    state_file(args.region).unlink(missing_ok=True)
+    info("cleanup finished")
+    return True
+
+
+def _delete_sg(ec2, sg: str) -> bool:
+    try:
+        ec2.delete_security_group(GroupId=sg)
+        return True
+    except ec2.exceptions.ClientError as e:
+        if "DependencyViolation" in str(e):
+            return False
+        raise
+
+
+# --------------------------------------------------------------------------- main
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", choices=["preflight", "prepare", "forward", "smoke", "status", "cleanup", "all"])
+    p.add_argument("--profile", default=os.environ.get("AWS_PROFILE"), help="AWS profile (default: $AWS_PROFILE)")
+    p.add_argument("--region", default=os.environ.get("AWS_REGION", "eu-central-1"))
+    p.add_argument("--instance-type", default="t3.small")
+    p.add_argument("--subnet-id", help="subnet with outbound access; default: default VPC")
+    args = p.parse_args()
+
+    if args.command == "forward":
+        return cmd_forward(args)
+    steps = {"preflight": [cmd_preflight], "prepare": [cmd_prepare], "smoke": [cmd_smoke],
+             "status": [cmd_status], "cleanup": [cmd_cleanup],
+             "all": [cmd_preflight, cmd_prepare, cmd_smoke]}[args.command]
+    for step in steps:
+        if not step(args):
+            info(f"stopping after failed step '{step.__name__[4:]}'")
+            break
+    if args.command in ("prepare", "smoke", "all"):
+        info(f"resources keep running (costs!) - remove them with: "
+             f"python {Path(__file__).name} cleanup --region {args.region}"
+             f"{' --profile ' + args.profile if args.profile else ''}")
+    return summary() if RESULTS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
