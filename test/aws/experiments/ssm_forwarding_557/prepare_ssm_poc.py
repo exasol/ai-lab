@@ -25,8 +25,8 @@ and the state live in ~/.ai-lab-ssm-poc (mode 0700), never in the repository.
 
 Usage (in a separate Python 3.12 venv):
   pip install boto3 aws-ssm-bridge==0.6.0
-  python prepare_ssm_poc.py all --profile dss_aws_tests --region eu-central-1
-  python prepare_ssm_poc.py cleanup --profile dss_aws_tests --region eu-central-1
+  python prepare_ssm_poc.py all --profile <profile> --region eu-central-1
+  python prepare_ssm_poc.py cleanup --profile <profile> --region eu-central-1
 """
 from __future__ import annotations
 
@@ -58,6 +58,12 @@ SSM_POLICY_ARN = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 PROJECT_TAG = {"Key": "exasol:project", "Value": "DataScienceSandbox"}
 POC_TAG = {"Key": "exasol:experiment", "Value": "ai-lab-557-ssm-forwarding"}
 
+
+def resource_tags(owner: str) -> list[dict[str, str]]:
+    """Tags put on every AWS resource this experiment creates (same keys as the AI-Lab EC2 template)."""
+    return [PROJECT_TAG, POC_TAG, {"Key": "exasol:owner", "Value": owner},
+            {"Key": "Name", "Value": f"{NAME_PREFIX}-{owner}"}]
+
 # Stand-in for Jupyter: an HTTP server bound to the instance's loopback only,
 # so it is reachable exclusively through the SSM tunnel.
 USER_DATA = """#!/bin/bash
@@ -77,6 +83,27 @@ systemctl enable --now poc-http.service
 """
 
 RESULTS: list[tuple[str, bool, str]] = []
+
+# Tools AI-Lab must not depend on. "smoke" puts fake versions of them first on
+# the PATH of the forwarding process; any invocation is recorded and fails the test.
+GUARDED_TOOLS = ("aws", "session-manager-plugin")
+GUARD_DIR = STATE_DIR / "guard-bin"
+GUARD_LOG = STATE_DIR / "guard-invocations.log"
+
+
+def install_tool_guard() -> None:
+    GUARD_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    GUARD_LOG.unlink(missing_ok=True)
+    for tool in GUARDED_TOOLS:
+        path = GUARD_DIR / tool
+        path.write_text(f'#!/bin/sh\necho "{tool} $(date +%s)" >> "{GUARD_LOG}"\n'
+                        f'echo "{tool} must not be used" >&2\nexit 99\n')
+        os.chmod(path, 0o700)
+
+
+def guarded_tool_invocations() -> list[str]:
+    return GUARD_LOG.read_text().splitlines() if GUARD_LOG.exists() else []
 
 
 # --------------------------------------------------------------------------- output helpers
@@ -142,6 +169,14 @@ def caller_identity(sess) -> dict[str, str]:
     return {"account": ident["Account"], "arn": ident["Arn"]}
 
 
+def aws_error(e: Exception) -> str:
+    """Error code and message only - AWS error messages contain no credentials."""
+    err = getattr(e, "response", {}).get("Error", {}) if hasattr(e, "response") else {}
+    if err:
+        return f"{err.get('Code', type(e).__name__)}: {err.get('Message', '')}"
+    return f"{type(e).__name__}: {e}"
+
+
 def owner_from_arn(arn: str) -> str:
     return arn.rsplit("/", 1)[-1][:64]
 
@@ -205,9 +240,10 @@ def console_fingerprints(sess, instance_id: str) -> set[str]:
 def cmd_preflight(args: argparse.Namespace) -> bool:
     ok = True
     ok &= check("python >= 3.12", sys.version_info >= (3, 12), sys.version.split()[0])
-    for tool in ("session-manager-plugin", "aws"):
+    for tool in GUARDED_TOOLS:
         path = shutil.which(tool)
-        ok &= check(f"'{tool}' not on PATH", path is None, path or "")
+        info(f"'{tool}' is installed at {path} - fine: 'smoke' shadows it and proves it is never invoked"
+             if path else f"'{tool}' not installed")
     for tool in ("ssh", "ssh-keyscan"):
         ok &= check(f"'{tool}' available", shutil.which(tool) is not None)
     for mod in ("boto3", "aws_ssm_bridge"):
@@ -234,7 +270,7 @@ def cmd_preflight(args: argparse.Namespace) -> bool:
         ident = caller_identity(aws_session(args))
         check("AWS credentials (sts:GetCallerIdentity)", True, f"account {ident['account']}, {ident['arn']}")
     except Exception as e:  # noqa: BLE001
-        ok &= check("AWS credentials (sts:GetCallerIdentity)", False, type(e).__name__)
+        ok &= check("AWS credentials (sts:GetCallerIdentity)", False, aws_error(e))
     if state:
         info(f"existing state found: {state_file(args.region)}")
     return bool(ok)
@@ -249,20 +285,42 @@ def ensure_role(sess, state: dict[str, Any], owner: str) -> None:
         "Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
     try:
         iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust),
-                        Description="AI-Lab #557 SSM forwarding experiment", Tags=[PROJECT_TAG, POC_TAG])
-        info(f"created IAM role {name}")
+                        Description="AI-Lab #557 SSM forwarding experiment", Tags=resource_tags(owner))
+        info(f"created IAM role {name} (tagged)")
     except iam.exceptions.EntityAlreadyExistsException:
-        info(f"IAM role {name} exists")
+        iam.tag_role(RoleName=name, Tags=resource_tags(owner))
+        info(f"IAM role {name} exists (tags ensured)")
     iam.attach_role_policy(RoleName=name, PolicyArn=SSM_POLICY_ARN)
     try:
-        iam.create_instance_profile(InstanceProfileName=name, Tags=[PROJECT_TAG, POC_TAG])
-        info(f"created instance profile {name}")
+        iam.create_instance_profile(InstanceProfileName=name, Tags=resource_tags(owner))
+        info(f"created instance profile {name} (tagged)")
     except iam.exceptions.EntityAlreadyExistsException:
-        pass
+        iam.tag_instance_profile(InstanceProfileName=name, Tags=resource_tags(owner))
     roles = iam.get_instance_profile(InstanceProfileName=name)["InstanceProfile"]["Roles"]
     if not any(r["RoleName"] == name for r in roles):
         iam.add_role_to_instance_profile(InstanceProfileName=name, RoleName=name)
     state["instance_profile"] = name
+
+
+def verify_tags(sess, state: dict[str, Any]) -> bool:
+    """Read the tags back from AWS and check every created resource carries the experiment tag."""
+    ec2, iam = sess.client("ec2"), sess.client("iam")
+    want = (POC_TAG["Key"], POC_TAG["Value"])
+    found: dict[str, list[dict[str, str]]] = {
+        "IAM role": iam.list_role_tags(RoleName=state["role_name"])["Tags"],
+        "instance profile": iam.list_instance_profile_tags(InstanceProfileName=state["instance_profile"])["Tags"],
+        "key pair": ec2.describe_key_pairs(KeyNames=[state["key_name"]])["KeyPairs"][0].get("Tags", []),
+    }
+    inst = ec2.describe_instances(InstanceIds=[state["instance_id"]])["Reservations"][0]["Instances"][0]
+    ec2_ids = [state["security_group_id"], state["instance_id"]]
+    ec2_ids += [m["Ebs"]["VolumeId"] for m in inst.get("BlockDeviceMappings", []) if "Ebs" in m]
+    ec2_ids += [n["NetworkInterfaceId"] for n in inst.get("NetworkInterfaces", [])]
+    for rid in ec2_ids:
+        found[rid] = ec2.describe_tags(Filters=[{"Name": "resource-id", "Values": [rid]}])["Tags"]
+    missing = [name for name, tags in found.items() if want not in {(t["Key"], t["Value"]) for t in tags}]
+    if missing:
+        info(f"resources without the experiment tag: {', '.join(missing)}")
+    return not missing
 
 
 def cmd_prepare(args: argparse.Namespace) -> bool:
@@ -288,7 +346,7 @@ def cmd_prepare(args: argparse.Namespace) -> bool:
     if not state.get("key_name"):
         key_name = f"{NAME_PREFIX}-{owner}-{int(time.time())}"
         key = ec2.create_key_pair(KeyName=key_name, KeyType="ed25519", TagSpecifications=[
-            {"ResourceType": "key-pair", "Tags": [PROJECT_TAG, POC_TAG]}])
+            {"ResourceType": "key-pair", "Tags": resource_tags(owner)}])
         STATE_DIR.mkdir(mode=0o700, exist_ok=True)
         key_path = STATE_DIR / f"{key_name}.pem"
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -296,7 +354,7 @@ def cmd_prepare(args: argparse.Namespace) -> bool:
             f.write(key["KeyMaterial"])
         state.update({"key_name": key_name, "key_file": str(key_path)})
         save_state(args.region, state)
-        info(f"created key pair {key_name} (private key mode 0600 in {STATE_DIR})")
+        info(f"created key pair {key_name} (tagged, private key mode 0600 in {STATE_DIR})")
 
     if args.subnet_id:
         vpc_id = ec2.describe_subnets(SubnetIds=[args.subnet_id])["Subnets"][0]["VpcId"]
@@ -311,10 +369,10 @@ def cmd_prepare(args: argparse.Namespace) -> bool:
         sg = ec2.create_security_group(
             GroupName=f"{NAME_PREFIX}-{owner}-{int(time.time())}", VpcId=vpc_id,
             Description="AI-Lab #557 SSM PoC - no inbound rules",
-            TagSpecifications=[{"ResourceType": "security-group", "Tags": [PROJECT_TAG, POC_TAG]}])
+            TagSpecifications=[{"ResourceType": "security-group", "Tags": resource_tags(owner)}])
         state["security_group_id"] = sg["GroupId"]
         save_state(args.region, state)
-        info(f"created security group {sg['GroupId']} (no inbound rules, default outbound)")
+        info(f"created security group {sg['GroupId']} (tagged, no inbound rules, default outbound)")
     perms = ec2.describe_security_groups(GroupIds=[state["security_group_id"]])["SecurityGroups"][0]
     check("security group has zero inbound rules", not perms["IpPermissions"])
 
@@ -325,9 +383,9 @@ def cmd_prepare(args: argparse.Namespace) -> bool:
             KeyName=state["key_name"], UserData=USER_DATA,
             IamInstanceProfile={"Name": state["instance_profile"]},
             MetadataOptions={"HttpTokens": "required", "HttpEndpoint": "enabled"},
-            TagSpecifications=[{"ResourceType": "instance", "Tags": [
-                PROJECT_TAG, POC_TAG, {"Key": "exasol:owner", "Value": owner},
-                {"Key": "Name", "Value": f"{NAME_PREFIX}-{owner}"}]}])
+            # Tag the instance and everything run_instances creates with it (root volume, network interface).
+            TagSpecifications=[{"ResourceType": rt, "Tags": resource_tags(owner)}
+                               for rt in ("instance", "volume", "network-interface")])
         if args.subnet_id:
             launch["NetworkInterfaces"] = [{"DeviceIndex": 0, "SubnetId": args.subnet_id,
                                             "Groups": [state["security_group_id"]],
@@ -346,11 +404,13 @@ def cmd_prepare(args: argparse.Namespace) -> bool:
         state["instance_id"] = wait_for("instance profile propagation", try_launch, 120, 10)
         state["ami_id"] = ami
         save_state(args.region, state)
-        info(f"launched {state['instance_id']} ({args.instance_type}, {ami})")
+        info(f"launched {state['instance_id']} ({args.instance_type}, {ami}); instance, volume and ENI tagged")
 
     iid = state["instance_id"]
     ec2.get_waiter("instance_running").wait(InstanceIds=[iid])
     check("instance running", True, iid)
+    check("all created resources tagged", verify_tags(sess, state),
+          "exasol:project, exasol:experiment, exasol:owner, Name")
     try:
         wait_for("SSM managed node to be Online", lambda: ssm_ping_status(sess, iid) == "Online", 600, 10)
         check("SSM managed node online", True)
@@ -440,7 +500,8 @@ class Child:
         cmd = [sys.executable, "-u", __file__, "forward", "--region", args.region]
         if args.profile:
             cmd += ["--profile", args.profile]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        env = dict(os.environ, PATH=f"{GUARD_DIR}{os.pathsep}{os.environ.get('PATH', '')}")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         self.lines: queue.Queue[str] = queue.Queue()
         threading.Thread(target=self._pump, daemon=True).start()
 
@@ -512,6 +573,7 @@ def cmd_smoke(args: argparse.Namespace) -> bool:
     if not iid:
         raise SystemExit("run 'prepare' first")
     check("SSM managed node online", ssm_ping_status(sess, iid) == "Online")
+    install_tool_guard()
 
     # 1. forwards up, functional checks, then SIGINT
     info("starting forwards (child process)")
@@ -586,6 +648,8 @@ def cmd_smoke(args: argparse.Namespace) -> bool:
     finally:
         blocker.close()
     verify_released(sess, iid, "after port conflict")
+    calls = guarded_tool_invocations()
+    check("AWS CLI / Session Manager plugin never invoked", not calls, "; ".join(calls))
     info("manual follow-ups: KMS-encrypted sessions, credential expiry, kill -9, pyssm-client comparison")
     return True
 

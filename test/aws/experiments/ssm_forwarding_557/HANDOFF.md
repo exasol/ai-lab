@@ -59,7 +59,7 @@
 | Risk | Detail | Mitigation / next action |
 |---|---|---|
 | Platform coverage | No wheels for **Linux arm64** and **macOS x86_64**. Linux wheel needs **glibc >= 2.39** (Ubuntu 24.04+, Fedora 40+); Ubuntu 22.04, Debian 12, RHEL 9 fall back to the sdist and need Rust >= 1.94.1. | Ask the team which developer platforms must be supported (not documented in `doc/`). If needed, request additional wheels upstream or document the Rust requirement. |
-| AWS profile handling | No `profile` argument; AI-Lab passes `--aws-profile` to boto3 today. | Verify `AWS_PROFILE` with plain keys, `role_arn` profiles and MFA (`dss_aws_tests` / `dss_aws_tests_mfa`). In #559 set the environment only for the forwarding component. |
+| AWS profile handling | No `profile` argument; AI-Lab passes `--aws-profile` to boto3 today. | Verify `AWS_PROFILE` with plain keys, `role_arn` profiles and MFA-based temporary credentials. In #559 set the environment only for the forwarding component. |
 | Bus factor / adoption | Single maintainer, young project, low adoption. | Pin exact version, review the diff on each upgrade, keep the wrapper in #559 thin so the package can be replaced. |
 | Credential expiry | Unknown behaviour of open forwards when temporary credentials expire. | Manual test (see README). |
 | Hard kill | After `kill -9` the SSM session stays until timeout. | Document; `cleanup`/session timeout settings in #558. |
@@ -80,7 +80,7 @@
 
 1. Clarify the required developer platforms with the team.
 2. Run in a clean Python 3.12 venv (no AWS CLI, no plugin):
-   `python prepare_ssm_poc.py all --profile dss_aws_tests --region eu-central-1`; fix the script if the
+   `python prepare_ssm_poc.py all --profile <profile> --region eu-central-1`; fix the script if the
    aws-ssm-bridge API behaves differently from its stubs.
 3. Manual tests: KMS-encrypted sessions, credential expiry, `kill -9`, assumed-role/MFA profile,
    debug-log redaction, short pyssm-client run for the record.
