@@ -7,4 +7,4 @@ This release fixes 30 Dependabot alerts by updating affected Python dependencies
 ## Changes
 
 * #554: Fixed 30 Dependabot alerts by updating affected dependencies.
-* #557: Compared plugin-free SSM forwarding packages for AI-Lab and identified a preliminary candidate. End-to-end AWS validation is pending.
+* #557: Verified concurrent SSH and JupyterLab access through aws-ssm-bridge on a private test instance. The package evaluation is still open.

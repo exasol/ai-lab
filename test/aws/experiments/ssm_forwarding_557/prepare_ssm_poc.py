@@ -24,8 +24,8 @@ Neither the AWS CLI nor the Session Manager plugin is used or required.
 Credentials, tokens and the private key are never printed. The private key
 and the state live in ~/.ai-lab-ssm-poc (mode 0700), never in the repository.
 
-See README.md for the Python 3.12 setup, staged AWS validation, and separate
-cleanup instructions.
+See doc/design/ssm_forwarding_557_handoff.md in the repository for the
+Python 3.12 setup, AWS validation and separate cleanup instructions.
 """
 from __future__ import annotations
 
