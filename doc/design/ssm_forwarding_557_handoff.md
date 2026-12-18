@@ -3,14 +3,15 @@
 | | |
 |---|---|
 | Issue | [#557](https://github.com/exasol/ai-lab/issues/557) (part of [#556](https://github.com/exasol/ai-lab/issues/556), epic PI-7800) |
-| Branch / PR | `skyglass/feature/558-provision-ec2-for-ssm` / [#562](https://github.com/exasol/ai-lab/pull/562) (draft, closes #557 and #558) |
+| Branch / PR | `skyglass/feature/558-provision-ec2-for-ssm` / [#562](https://github.com/exasol/ai-lab/pull/562) (closes #557) |
 | Status | Desk research done, **preliminary selection: aws-ssm-bridge 0.6.0**. AWS end-to-end proof **not yet run**. |
 | Date | 2026-12-15 |
 
 ## TL;DR
 
-* **aws-ssm-bridge 0.6.0 is the preliminary choice.** pyssm-client 0.2.1 is ruled out because it does
-  not support KMS session encryption (hard requirement of #557) and has no library-level port-forwarding API.
+* **aws-ssm-bridge 0.6.0 is the preliminary choice** because it exposes a library-level port-forwarding API
+  and has a public source repository.
+* KMS compatibility with the required account configuration remains part of #557's AWS proof.
 * The choice is **not final** until `prepare_ssm_poc.py all` passes against real AWS (#557 acceptance criteria).
 * Biggest open risks for aws-ssm-bridge: **platform coverage of its wheels** and **AWS profile handling**
   (no `profile` parameter; relies on the default credential chain / `AWS_PROFILE`).
@@ -30,7 +31,7 @@
 | Python | `>=3.12` | `>=3.8`, abi3 wheels (works with 3.12) |
 | Implementation | pure Python (boto3, click, websockets) | Rust core with Python bindings; OpenSSL bundled; no Python dependencies; CycloneDX SBOM in the wheel |
 | Artifacts | `py3-none-any` wheel + sdist | wheels: `manylinux_2_39_x86_64`, `macosx_11_0_arm64`, `win_amd64`; sdist (needs Rust >= 1.94.1) |
-| **KMS session encryption** | **Not supported.** `communicator/message_handlers.py:85`: `"KMSEncryption not supported in Python client"`; encryption challenge is ignored (`:138`) | **Supported** (AES-256-GCM): `Session.is_encrypted`, `SsmCryptoError` |
+| **Client handling of KMS negotiation when requested by the agent** | Rejects the request in `communicator/message_handlers.py` | Implements the handshake and reports its result via `Session.is_encrypted` |
 | Port forwarding API | Only inside the CLI layer: `cli/coordinator.py` `SessionManagerPlugin.run_port_forward_session()`, which installs its own signal handlers and runs one listener per process | Library API: `SessionManager.start_port_forward(target, remote_port, reason)`, `PortForwarder.bind("127.0.0.1:<port>")`, `forward(session)`, `stop()`, `Session.terminate()` (idempotent), async context managers |
 | Concurrent connections | via smux | smux-multiplexed, `max_connections` per forwarder (default 100) |
 | Bind address | `127.0.0.1` hard-coded (`cli/port_forward.py:64`) – good, but not configurable | caller chooses address in `PortForwarder.bind` – we pass `127.0.0.1` |
@@ -44,15 +45,23 @@
 
 ## Why aws-ssm-bridge
 
-1. **KMS encryption is a hard requirement** of #557 ("KMS compatibility is demonstrated against the required account
-   configuration"). pyssm-client explicitly rejects it; with KMS enabled in Session Manager preferences
-   it cannot open sessions at all.
-2. **A real library API** for exactly our use case (two concurrent forwards, explicit loopback bind, explicit
-   terminate). pyssm-client would require using its CLI coordinator internals or forking it – close to the
+1. **A library API** for two concurrent forwards, explicit loopback binding and explicit session
+   termination. pyssm-client would require using its CLI coordinator internals or forking it – close to the
    "custom Session Manager protocol implementation" rabbit hole the epic excludes.
-3. **Reviewable provenance**: public repository, SBOM, typed errors, `reason` for CloudTrail attribution.
+2. **Reviewable provenance**: public repository, SBOM, typed errors, `reason` for CloudTrail attribution.
    pyssm-client has no linked source and a release published on the same day as this evaluation.
-4. **No plugin and no AWS CLI subprocess** – true for both, so not a differentiator.
+
+## KMS compatibility
+
+AWS lists three session types for additional KMS encryption and omits `Port`. The upstream SSM Agent's
+`isEncryptionEnabled` explicitly disables the KMS handshake for the `Port` plugin even when a KMS key ID is set.
+The clients' different KMS capabilities therefore do not distinguish them for the standard port-forwarding
+session in the agent implementation reviewed. [AWS KMS session settings](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-enable-encryption.html),
+[SSM Agent encryption check](https://github.com/aws/amazon-ssm-agent/blob/mainline/agent/session/plugins/sessionplugin/sessionplugin.go#L110-L115).
+
+Issue #557 still requires testing both clients with the intended port-forwarding document and account settings.
+Record whether forwarding succeeds and whether a KMS handshake occurs. If the account requires additional KMS
+encryption for port forwarding, record the gap and confirm the requirement before selecting a package.
 
 ## Risks and open points (must be answered before the selection is final)
 
@@ -61,29 +70,29 @@
 | Platform coverage | No wheels for **Linux arm64** and **macOS x86_64**. Linux wheel needs **glibc >= 2.39** (Ubuntu 24.04+, Fedora 40+); Ubuntu 22.04, Debian 12, RHEL 9 fall back to the sdist and need Rust >= 1.94.1. | Ask the team which developer platforms must be supported (not documented in `doc/`). If needed, request additional wheels upstream or document the Rust requirement. |
 | AWS profile handling | No `profile` argument; AI-Lab passes `--aws-profile` to boto3 today. | Verify `AWS_PROFILE` with plain keys, `role_arn` profiles and MFA-based temporary credentials. In #559 set the environment only for the forwarding component. |
 | Bus factor / adoption | Single maintainer, young project, low adoption. | Pin exact version, review the diff on each upgrade, keep the wrapper in #559 thin so the package can be replaced. |
-| Credential expiry | Unknown behaviour of open forwards when temporary credentials expire. | Manual test (see README). |
+| Credential expiry | Unknown behaviour of open forwards when temporary credentials expire. | Manual test (see the [experiment README](../../test/aws/experiments/ssm_forwarding_557/README.md)). |
 | Hard kill | After `kill -9` the SSM session stays until timeout. | Document; `cleanup`/session timeout settings in #558. |
 | Secret redaction | Debug logging of the Rust core not yet reviewed. | Run with `configure_logging("debug")` and grep for tokens. |
 | Host-key fingerprints | Trusted first use relies on `-----BEGIN SSH HOST KEY FINGERPRINTS-----` in the EC2 console output (cloud-init on Ubuntu). | Verified by `prepare`/`smoke`; if missing on the AI-Lab source AMI, an alternative is needed for #560. |
 | CI permissions | CI/release IAM roles in `doc/developer_guide/aws.md` have no IAM actions; an instance role in the CloudFormation template will fail there. | Part of #558: add IAM permissions or reference a pre-created instance profile (only `iam:PassRole`). |
 
-## Experiment in this folder
+## Experiment files
 
-* `prepare_ssm_poc.py` – preflight, prepare (IAM role/profile, key pair, **security group without inbound rules**,
+* [`prepare_ssm_poc.py`](../../test/aws/experiments/ssm_forwarding_557/prepare_ssm_poc.py) – preflight, prepare (IAM role/profile, key pair, **security group without inbound rules**,
   Ubuntu 24.04 instance with an HTTP stand-in for Jupyter on instance-local 127.0.0.1:49494, SSM readiness,
   host-key fingerprints), `forward`, `smoke`, `status`, `cleanup`.
-* `README.md` – setup, usage, required caller permissions, manual tests.
+* [Experiment README](../../test/aws/experiments/ssm_forwarding_557/README.md) – setup, usage, required caller permissions, manual tests.
 * Static checks only so far: `ruff` clean, compiles, `--help` works, the SSH fingerprint calculation matches
   `ssh-keygen -lf`. The aws-ssm-bridge calls are written against its type stubs and are **not yet exercised**.
 
 ## Next steps
 
 1. Clarify the required developer platforms with the team.
-2. Run in a clean Python 3.12 venv (no AWS CLI, no plugin):
+2. From the [experiment directory](../../test/aws/experiments/ssm_forwarding_557), run in a clean Python 3.12 venv (no AWS CLI, no plugin):
    `python prepare_ssm_poc.py all --profile <profile> --region eu-central-1`; fix the script if the
    aws-ssm-bridge API behaves differently from its stubs.
-3. Manual tests: KMS-encrypted sessions, credential expiry, `kill -9`, assumed-role/MFA profile,
-   debug-log redaction, short pyssm-client run for the record.
+3. Manual tests: port forwarding with the required KMS account settings for both clients, credential expiry,
+   `kill -9`, assumed-role/MFA profile, and debug-log redaction.
 4. `python prepare_ssm_poc.py cleanup ...` – the instance costs money while it runs.
 5. Write the final evaluation (this table + measured results) to `doc/developer_guide/` and comment the decision on #557.
 6. If aws-ssm-bridge fails a hard requirement: document the blocker on #557 and revisit scope with the team.
