@@ -58,7 +58,7 @@ poetry run -- pytest --docker-image-notebook-test <name:version>
 
 ## Executing Tests Using AWS Localstack
 
-Some of the integration tests involving AWS services are using [Localstack](https://docs.localstack.cloud/aws/getting-started/installation/) instead of real AWS services.
+Some of the integration tests involving AWS services are using [Localstack](https://docs.docker.com/guides/localstack/) instead of real AWS services.
 
 The AI Lab tests can interact with the emulated services inside a Localstack Docker Container like with real AWS services saving time and costs for cloud resources.
 
@@ -69,16 +69,7 @@ The following pytest fixtures in file `test/integration/aws/conftest.py` will de
 * `local_stack` configures localstack to forward its internal port.
 * `local_stack_aws_access` passes the Docker host to the constructor of `AwsLocalStackAccess`.
 
-See also [localstack documentation](https://docs.localstack.cloud/aws/customization/networking/external-port-range/).
-
-## SSM forwarding experiment (#557)
-
-The [experiment and runbook](../design/ssm_forwarding_557_handoff.md) compare two Python 3.12
-clients on disposable private EC2 instances without the AWS CLI or Session Manager plugin.
-Both carried verified SSH and authenticated JupyterLab traffic. Prefer `aws-ssm-bridge` 0.6.0
-for the standard port document. It passed all 44 checks. `pyssm-client` 0.2.1 left two sessions
-active after SIGINT and required separate cleanup. See the [adoption constraints](../design/ssm_forwarding_557_handoff.md#decision-and-acceptance-criteria)
-before integrating either package. This experiment runs separately from the AWS tests below.
+See also [localstack documentation](https://docs.localstack.cloud/aws/capabilities/networking/external-port-range/).
 
 ## Executing Tests Involving AWS Resources
 
