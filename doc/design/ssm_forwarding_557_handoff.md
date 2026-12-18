@@ -6,104 +6,142 @@
 The experiment used its Python API to manage both tunnels in one process and close both
 sessions on exit. `pyssm-client` 0.2.1 required manual session cleanup.
 
-Before adopting the bridge, verify [port restrictions](#provisioning-notes-for-558),
-confirm [wheel availability](#selection-rationale-and-compatibility) for the machines that run
-the client and [review the bundled libraries](#dependency-review). If these requirements rule
-out both packages, revisit the scope with the team.
+Before adoption, verify [port restrictions](#5-restrict-forwarding-to-the-two-ports), confirm
+[platform support](#selection-rationale-and-compatibility) and assess the
+[dependency advisories](#dependency-review). Revisit the scope if both clients fall short.
 
 [Live results](#live-aws-proof) · [Package comparison](#comparison) · [Runbook](#reproduce-the-experiment) · [Cleanup](#6-clean-up-and-verify-deletion)
 
 ## Live AWS proof
 
-On 2026-12-18, each client ran against a fresh private Ubuntu 24.04 `t3.small` in `eu-central-1`.
-The same Linux x86_64 container ran Python 3.12.16, glibc 2.41 and boto3 1.45.3.
-Preflight confirmed the AWS CLI and Session Manager plugin were absent. The process guard
-recorded zero calls to either tool.
+On 2026-12-18, each client used a fresh private Ubuntu 24.04 `t3.small` in `eu-central-1`.
+The Linux x86_64 container ran Python 3.12.16, glibc 2.41 and boto3 1.45.3.
+Preflight confirmed that the AWS CLI and Session Manager plugin were absent.
+The script recorded zero calls to either tool.
 
 | Client | Result | Shutdown |
 |---|---|---|
-| `aws-ssm-bridge` 0.6.0 | `all` reported **44 passed, 0 failed** | SIGINT and SIGTERM each produced exit code 0. A deliberate conflict on port 49494 produced exit code 2. Each case left both ports free and zero active sessions. |
-| `pyssm-client` 0.2.1 | `prepare` passed all 6 checks. `compare` reported **18 passed, 1 failed** and exited 1. | Both processes exited 0 on SIGINT and released their ports. `DescribeSessions` still listed two active sessions after 90 seconds. |
+| `aws-ssm-bridge` 0.6.0 | `all` recorded **44 passed, 0 failed** | SIGINT and SIGTERM returned 0. A deliberate port conflict returned 2. Each case freed both ports and left zero active sessions. |
+| `pyssm-client` 0.2.1 | `compare` recorded **18 passed, 1 failed** | Both processes released their ports on SIGINT. Two SSM sessions remained active after 90 seconds. |
 
 ### What both clients proved
 
-| Check | Evidence |
-|---|---|
-| Network | Each instance had private IPv4 only and one security group with zero inbound rules. The agent reached Systems Manager through private `ssm` and `ssmmessages` endpoints. |
-| Concurrent sessions | `ss` confirmed loopback-only listeners. `127.0.0.1:10022` forwarded to TCP/22 and `127.0.0.1:49494` to TCP/49494 on the same instance. |
-| SSH | All three scanned host keys matched the EC2 console fingerprints. Five concurrent connections succeeded. OpenSSH rejected an unexpected key. |
-| File transfer | SFTP sent 26 chunks of up to 2 MiB, one at a time, using 8 KiB writes and two outstanding requests. SHA-256 checks passed for each chunk and the full archive. |
-| JupyterLab | Authenticated requests to `/api/status` and `/lab` succeeded. The test created, read and deleted a Python kernel through `/api/kernels` while SSH was active. |
+* Each instance used private `ssm` and `ssmmessages` endpoints and one security group with
+  zero inbound rules. `ss` confirmed that both listeners bound only to `127.0.0.1`.
+  Local ports 10022 and 49494 forwarded to instance ports 22 and 49494 respectively.
+* All three SSH host keys matched the EC2 console fingerprints. Five concurrent connections
+  succeeded. OpenSSH rejected an unexpected key.
+* SFTP sent 26 chunks of up to 2 MiB sequentially with 8 KiB writes and two outstanding
+  requests. Each chunk and the complete archive passed SHA-256 verification.
+* While SSH was active, the test loaded the authenticated JupyterLab page and created,
+  read and deleted a Python kernel through the REST API.
 
 ### pyssm-client comparison and teardown
 
-The pyssm CLI closes the data channel in `session/session.py`. Ending the session in AWS
-requires a separate `TerminateSession` call. The script's `cleanup` command ended both sessions,
-removed the comparison resources and exited 0.
-
-For the bridge run, a later `status` showed empty local state. AWS resource deletion remains unverified.
+`cleanup` called `TerminateSession` for both pyssm sessions, removed the comparison resources
+and exited 0. For the bridge run, `status` confirmed empty local state only. AWS resource
+deletion remains unverified.
 
 ## Provisioning notes for #558
 
-### Enforce the allowed ports
+[Register each instance with SSM at boot](https://github.com/exasol/ai-lab/issues/558) and keep the
+existing `Ec2SecurityGroup` rules until #561.
+
+### 1. Attach the instance profile
+
+Use [`ensure_role()` in the experiment](../../test/aws/experiments/ssm_forwarding_557/prepare_ssm_poc.py)
+as a reference for [`ec2_cloudformation.jinja.yaml`](../../exasol/ds/sandbox/templates/ec2_cloudformation.jinja.yaml).
+
+| Logical ID | CloudFormation change |
+|---|---|
+| `SsmInstanceRole` | Add an `AWS::IAM::Role` that trusts `ec2.amazonaws.com` for `sts:AssumeRole`. Attach [`AmazonSSMManagedInstanceCore`](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-instance-permissions.html). |
+| `SsmInstanceProfile` | Add an [`AWS::IAM::InstanceProfile`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-iam-instanceprofile.html) with `Roles: [!Ref SsmInstanceRole]`. |
+| `EC2Instance` | Set `IamInstanceProfile: !Ref SsmInstanceProfile`. Encode the boot script in `UserData` with `Fn::Base64`. |
+
+[`AwsAccess.upload_cloudformation_stack()`](../../exasol/ds/sandbox/lib/aws_access/aws_access.py)
+already declares IAM capabilities. Limit the deployment identity’s [`iam:PassRole`](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html)
+to the EC2 role with `iam:PassedToService = ec2.amazonaws.com`.
+
+### 2. Start the agent at boot
+
+* Adapt `BOOTSTRAP` for each supported AMI. Install [SSM Agent 3.0.222.0 or later](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-prerequisites.html)
+  and enable its service at boot. Start `snap.amazon-ssm-agent.amazon-ssm-agent.service` on Ubuntu snap images
+  or `amazon-ssm-agent.service` for Debian packages.
+* Verify DNS and HTTPS access to the [regional endpoints](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-create-vpc.html).
+  For PrivateLink, enable private DNS and allow TCP/443 from the instance group to the
+  `ssm` and `ssmmessages` endpoint group. Preserve outbound access for packages and images.
+* Write agent status, endpoint probe results and SHA-256 host key fingerprints to the EC2 console.
+
+### 3. Wait for SSM before Ansible
+
+1. In `AwsAccess`, use `_get_aws_client("ssm")` and filter `describe_instance_information()`
+   by `InstanceIds` as in `ssm_ping_status()`.
+2. Add `wait_for_ssm_ready(aws_access, instance_id)`. Use the polling interval and timeout
+   from `wait_for_boot()` to check for `PingStatus=Online` every 15 seconds for up to 300 seconds.
+3. In [`run_setup_ec2.py`](../../exasol/ds/sandbox/lib/setup_ec2/run_setup_ec2.py) and
+   [`run_create_vm()`](../../exasol/ds/sandbox/lib/run_create_vm.py), replace the fixed sleep after
+   EC2 reaches `running` with this helper. In `_ec2_status_with_optional_dependencies()`,
+   pass in `aws_access` and call the helper before the `installer is None` return.
+4. Raise access errors immediately. On timeout, report elapsed time, last ping status and boot
+   diagnostics. Propagate the error through `EC2StackLifecycleContextManager` for cleanup.
+
+### 4. Define the caller policy
+
+Provide [IAM policy examples](https://docs.aws.amazon.com/systems-manager/latest/userguide/getting-started-restrict-access-quickstart.html)
+with separate statements for the instance and document.
+
+| Action | Scope |
+|---|---|
+| `ssm:StartSession` on EC2 | Selected instance ARN or trusted tags `exasol:project=DataScienceSandbox` and `exa_ai_lab_id=<lab ID>`. Require [`ssm:SessionDocumentAccessCheck`](https://docs.aws.amazon.com/service-authorization/latest/reference/list_ssm.html). |
+| `ssm:StartSession` on documents | Approved document ARN from step 5 only. |
+| `ssmmessages:OpenDataChannel`, `ssm:TerminateSession` | Session ARNs in the account and Region with `ssm:resourceTag/aws:ssmmessages:session-id = ${aws:userid}`. |
+| Readiness and diagnostics | `ssm:DescribeInstanceInformation` for registration and `ec2:GetConsoleOutput` on the target. |
+
+Record who manages caller policies, instance roles and any [KMS](#kms-compatibility) keys.
+Verify and document the [idle timeout](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-timeout.html)
+and [maximum session duration](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-max-timeout.html).
+
+### 5. Restrict forwarding to the two ports
 
 The proof used [`AWS-StartPortForwardingSession`](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/src/documents.rs#L98-L132).
-[Issue #558](https://github.com/exasol/ai-lab/issues/558) requires enforcement on the AWS side.
-Allow forwarding only to TCP/22 and TCP/49494 on the selected instance. Test both ports, then request
-port 8080. Require an explicit authorization or document validation error from AWS.
-A TCP refusal only shows that the connection failed.
+Test the following approach on a disposable stack to enforce the port list in AWS.
 
-**Custom document limitation.** The bridge's [Python binding](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/src/python/session.rs#L157-L186)
-assigns the `Port` type only to document names beginning with `AWS-StartPortForwardingSession`.
-AWS [reserves the `AWS-` prefix](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_CreateDocument.html).
-The binding classifies a customer document as `StandardStream`, which the
-[forwarder rejects](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/src/port_forward.rs#L123-L138).
-If enforcement requires a custom document, verify explicit support in a newer binding or another
-published client before starting #559.
+1. Define an [`AWS::SSM::Document`](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-ssm-document.html)
+   with `DocumentType: Session`, [`schemaVersion: '1.0'` and `sessionType: Port`](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-schema.html).
+   Set [`allowedValues: ["22", "49494"]`](https://docs.aws.amazon.com/systems-manager/latest/userguide/documents-syntax-data-elements-parameters.html)
+   on the string parameter `portNumber`. Use a Jinja raw block to preserve `{{ portNumber }}`
+   in `properties.portNumber`. Fix the destination to the target instance.
+2. Check client support. Bridge 0.6.0 [infers the session type from the name](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/src/python/session.rs#L157-L186).
+   It assigns `Port` only to names starting with `AWS-StartPortForwardingSession`.
+   AWS [reserves the `AWS-` prefix](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_CreateDocument.html).
+   Custom names receive `StandardStream`, which the [forwarder rejects](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/src/port_forward.rs#L123-L138).
+3. Test a published client with custom `Port` support. Give #559 the working version and
+   document name. Request upstream support if needed.
 
-### Prepare the instance
+### 6. Verify #558
 
-1. Attach an approved instance profile in the [EC2 template](../../exasol/ds/sandbox/templates/ec2_cloudformation.jinja.yaml).
-   The proof used `AmazonSSMManagedInstanceCore`, IMDSv2 and `AssociatePublicIpAddress=False`.
-   Retry temporary IAM propagation errors with a time limit. Verify that SSM Agent starts at
-   boot on each supported AMI.
-2. Check private DNS and HTTPS connectivity to the [regional endpoints](https://docs.aws.amazon.com/systems-manager/latest/userguide/setup-create-vpc.html).
-   The test VPC allowed TCP/443 from the instance group to a separate endpoint group.
-   Production also needs outbound access for packages and images.
-3. In the [EC2 setup flow](../../exasol/ds/sandbox/lib/setup_ec2/run_setup_ec2.py), wait for
-   `DescribeInstanceInformation` to report `Online` for the target and for EC2 to publish SSH
-   fingerprints. The script polls every 15 seconds for up to 300 seconds. Both nodes were online
-   at 47 seconds. Fingerprints appeared at 78 and 94 seconds. On timeout, report the last agent
-   status, endpoint probes and fingerprint count before exiting.
-
-### Assign permissions
-
-| Identity | Scope |
+| Check | Acceptance evidence |
 |---|---|
-| Deployment role | Limit [`iam:PassRole`](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_use_passrole.html) to the approved EC2 role. Assign responsibility for managing the role and profile. |
-| Developer or CI caller | Scope `ssm:StartSession` to approved targets and the approved document. Limit data channels and termination to the caller's sessions. Test these boundaries with IAM users and assumed roles. |
-| Account owner | Document IAM and KMS ownership. Verify the [idle timeout](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-timeout.html) and [maximum duration](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-max-timeout.html). |
+| Template | Assert profile attachment in [deployment tests](../../test/unit/aws/test_deploy_ec2.py). Run [`cfn-lint`](../../test/unit/aws/test_lint_cloudformation_templates.py). Update the [LocalStack test](../../test/integration/aws/localstack_test.py) to assert logical IDs and types. |
+| Readiness | Check registration before SSH and after reboot. Extend [lifecycle tests](../../test/unit/aws/test_run_lifecycle_for_ec2.py) to cover delayed registration, denied access, agent failure and endpoint timeout. |
+| Authorization | As an IAM user and an assumed role, forward TCP/22 and TCP/49494. Record an AWS authorization or validation error for `StartSession` on TCP/8080, unrelated targets and other documents. Verify that only the session owner can terminate it under this policy. |
+| Cleanup | Confirm zero active sessions and deletion of the stack, role and profile. |
 
 ## [#559](https://github.com/exasol/ai-lab/issues/559) Forwarding lifecycle
 
-* Expose both forwards through one synchronous context manager. Run the bridge's async API on
-  a dedicated event loop in a background thread. Enter the context when both sessions are ready.
-* Bind each loopback listener before starting its session. The Python binding returns a Future
-  from `forward()`. Schedule it with `asyncio.ensure_future()`.
-* Handle interruption during startup and active use. On every exit, stop listeners, terminate
-  each acquired session and join the thread. Limit retries for network failures and throttling.
-  Report any session that still needs cleanup with the original identity.
-* Test an established tunnel across credential expiry, then open a new session. Compare the
-  results with the [offline checks](#credentials-and-expiry).
+* Give callers a synchronous context manager. Run the bridge on a background event loop.
+  Bind each loopback listener before starting its session. Enter once both forwards are ready.
+* Use `asyncio.ensure_future()` for the Future returned by `forward()` in 0.6.0.
+* Handle interruptions during startup and use. On every exit, stop listeners, terminate acquired
+  sessions and join the thread. Bound retries and report sessions that need manual cleanup.
+* After [credentials expire](#credentials-and-expiry), test the active tunnel and start a new session.
 
 ## [#560](https://github.com/exasol/ai-lab/issues/560) Ansible and interactive access
 
-[Ansible runner wrapper 3.0.0](https://pypi.org/project/exasol-ansible-runner-wrapper/3.0.0/)
-renders a host name and an optional private key path. Keep the existing SSH user and key.
-For a single target, give the inventory host a unique name and set the variables below in
+Keep the existing SSH user and key. For one target, set these variables in
 [`Playbook.vars`](../../exasol/ds/sandbox/lib/setup_ec2/run_install_dependencies.py).
-The wrapper passes them to Ansible as `extravars` for the whole playbook. Use per-host
-settings for multiple targets.
+[Ansible runner wrapper 3.0.0](https://pypi.org/project/exasol-ansible-runner-wrapper/3.0.0/)
+passes them as `extravars` to the whole playbook. Use per-host settings for multiple targets.
 
 ```yaml
 ansible_host: 127.0.0.1
@@ -115,24 +153,21 @@ ansible_ssh_common_args: >-
   -o StrictHostKeyChecking=yes
 ```
 
-Enroll only keys whose SHA-256 fingerprints match the target's EC2 console output.
-Protect the key and known-hosts files with mode `0600`. Use the same host identity for
-Ansible and manual SSH. Print the SSH command and local Jupyter URL. Keep both forwards
-open while the user works.
+Wait separately for the EC2 console fingerprints. SSM was online after 47 seconds, while the
+fingerprints appeared after 78 and 94 seconds. Save only keys whose SHA-256 fingerprints match.
+Set the private key and known-hosts files to mode `0600`. Use the same alias for manual SSH.
+Print the SSH command and local Jupyter URL. Keep both tunnels open during use.
 
-Test setup and password reset with the real playbooks. Earlier parallel SSH uploads stalled
-even though short commands succeeded. Use the [verified SFTP settings](#what-both-clients-proved)
-as a starting point for sustained transfers.
+Test setup and password reset with the real playbooks. Parallel SSH uploads stalled in the proof.
+Use the [tested SFTP settings](#what-both-clients-proved) for large transfers.
 
 ## [#561](https://github.com/exasol/ai-lab/issues/561) Rollout checks
 
-* Keep the IPv4 and IPv6 inbound rule sets empty on every security group attached to the instance.
-  Test new and upgraded stacks. Verify that the groups block direct external access to SSH and
-  Jupyter while Ansible, manual SSH and Jupyter work through SSM.
-* Run a notebook cell in the browser to cover WebSocket traffic beyond the REST checks.
-* Use CloudTrail for session API events and caller identity. Keep sanitized Ansible logs for
-  task details because Session Manager records only metadata for SSH and port forwarding.
-* Terminate active sessions when revoking access.
+* Verify empty IPv4 and IPv6 ingress rules on every instance security group for new and upgraded stacks.
+  Confirm direct access is blocked and test Ansible, manual SSH and Jupyter through SSM.
+  Run a notebook cell in the browser to exercise WebSockets.
+* Use CloudTrail for caller identity and session events. Keep sanitized Ansible logs for task details.
+  Terminate active sessions when revoking access.
 
 ## Comparison
 
@@ -140,34 +175,30 @@ as a starting point for sustained transfers.
 |---|---|---|
 | Distribution | Python ≥ 3.8, Rust core, MIT | Python ≥ 3.12, pure Python, Apache-2.0 |
 | Dependencies | The Linux wheel bundles native libraries, including OpenSSL. | boto3 ≥ 1.34.0, click ≥ 8.1.0, websockets ≥ 15.0.1 |
-| API | `SessionManager.start_port_forward()`, `PortForwarder.stop()` and `Session.terminate()` | One CLI process per port. The CLI handles signals and uses the standard document for local forwarding. |
-| Maintenance at review | Beta, six releases, latest 2026-09-19. [Public source](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/src/python/session.rs#L86-L109), one maintainer. | Beta, four releases, latest 2026-12-15. The wheel contains the source. Its metadata omits the repository URL. |
+| API | `SessionManager.start_port_forward()`, `PortForwarder.stop()` and `Session.terminate()` | One CLI process per port using the standard AWS document. |
+| Maintenance at review | Beta, six releases, latest 2026-09-19. [Public source](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/src/python/session.rs#L86-L109), one maintainer. | Beta, four releases, latest 2026-12-15. Source in the wheel, repository URL absent from metadata. |
 
 ### Selection rationale and compatibility
 
-[AI-Lab uses Python 3.12](../../pyproject.toml). The [system requirements](../user_guide/system-requirements.md)
-specify x86_64. [Docker clients](../user_guide/docker/prerequisites.md) can run on Linux, macOS
-or Windows. Choose the wheel for the machine that runs the forwarding process.
+[AI-Lab](../../pyproject.toml) uses Python 3.12. Its [system requirements](../user_guide/system-requirements.md)
+specify x86_64. Choose the wheel for the [client machine](../user_guide/docker/prerequisites.md).
+Both clients publish source distributions. A binary-only download check found a universal
+pyssm wheel for all five [targets](https://github.com/exasol/ai-lab/issues/556).
 
-The `pip download --only-binary=:all: --no-deps` check found a universal pyssm wheel
-for all five Python 3.12 targets in [#556](https://github.com/exasol/ai-lab/issues/556).
-
-| Target | Bridge installation |
+| Platform | Bridge 0.6.0 installation |
 |---|---|
 | Linux x86_64 | `manylinux_2_39_x86_64` wheel, glibc ≥ 2.39 |
 | macOS arm64 | `macosx_11_0_arm64` wheel |
-| Windows x86_64 | `win_amd64` wheel |
-| Linux arm64 and macOS x86_64 | Source build requiring Rust ≥ 1.94.1. Build and runtime support remain unverified. |
-
-Both packages publish source distributions. Verify signal handling separately for Windows deployments.
+| Windows x86_64 | `win_amd64` wheel. Verify signal handling on Windows. |
+| Linux arm64 and macOS x86_64 | Source build with Rust ≥ 1.94.1. Build and runtime support remain unverified. |
 
 ### Dependency review
 
-On 2026-12-18, PyPI listed zero active advisories for either client or its resolved Python
-dependencies. The Open Source Vulnerabilities database matched nine Rust packages in the
-bridge Linux wheel. Check which affected code paths the client uses, starting with AWS SDK
-certificate verification. Review the bundled OpenSSL package (`libssl3t64` 3.0.13-0ubuntu3.15)
-separately. Verify fixes in the replacement wheel's software bill of materials.
+On 2026-12-18, PyPI listed zero active advisories for the clients and resolved Python dependencies.
+The OSV database matched nine Rust packages in the bridge Linux wheel. Check which affected paths
+the client uses, starting with certificate verification. Review bundled OpenSSL
+(`libssl3t64` 3.0.13-0ubuntu3.15) separately. Verify fixes against the replacement wheel’s
+software bill of materials.
 
 | Bundled version | Advisory | Upstream fix |
 |---|---|---|
@@ -183,60 +214,57 @@ separately. Verify fixes in the replacement wheel's software bill of materials.
 
 ### Credentials and expiry
 
-Both AWS runs used temporary MFA credentials from the environment. The following checks used
-the published clients with synthetic credentials and mock services on an isolated loopback network.
+Both AWS runs used temporary MFA credentials from the environment. Offline tests used synthetic
+credentials and mock services.
 
-| Case | Result |
+| Offline test | Result |
 |---|---|
-| Named profile and conflicting environment keys | Both clients signed requests with the profile key. The script clears inherited keys before the bridge reads `AWS_PROFILE`. |
-| Assumed role with `credential_source = Environment` | Both used the role identity returned by mock STS. The bridge adapter uses boto3 to resolve the role once per process. Its credentials stay fixed until exit. |
-| Expired credentials at startup | Both returned 1 on `ExpiredTokenException`. The raw pyssm CLI echoed the mock error, including the test secret. The script filtered it. |
-| Untrusted WebSocket certificate | Both clients rejected the certificate. The bridge also requested session termination. |
+| Named profile and conflicting environment keys | Both clients used the profile. The script clears inherited keys before the bridge reads `AWS_PROFILE`. |
+| Assumed role with `credential_source = Environment` | Both used the mock STS role. The bridge adapter resolves credentials once per process through boto3. |
+| Expired credentials at startup | Both exited 1 on `ExpiredTokenException`. The pyssm CLI echoed the mock secret in the error. The script filtered it. |
+| Untrusted WebSocket certificate | Both rejected the certificate. The bridge requested session termination. |
 
 ### Transport and diagnostics
 
 The [bridge](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/src/connection.rs#L103-L202)
-checks the `wss` scheme and AWS messaging host, strips URL token parameters and sends the token
-in the channel-open message over [native TLS](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/Cargo.toml#L78).
-The pyssm client sends a bearer header, accepts both `ws` and `wss` URLs and logs the URL at debug level.
-Require `wss` and certificate validation. Keep tokens in memory and limit diagnostics to the
-operation, status and error code.
+validates the `wss` scheme and AWS messaging host, strips URL tokens and sends the token over
+[native TLS](https://github.com/hupe1980/aws-ssm-bridge/blob/v0.6.0/Cargo.toml#L78).
+The pyssm client uses a bearer header, accepts `ws` and `wss` and logs the URL at debug level.
+Require `wss` and certificate validation. Keep tokens in memory. Log only the operation, status and error code.
 
 ## KMS compatibility
 
-Session Manager preferences in `eu-central-1` showed **KMS encryption disabled** between runs.
-Both bridge sessions reported `encrypted=False` for the additional KMS layer. TLS protected
-the data channel and SSH encrypted its own traffic.
+Session Manager had **KMS encryption disabled** in `eu-central-1`. Both bridge sessions reported
+`encrypted=False` for the additional KMS layer. TLS protected the data channel and SSH encrypted
+its own traffic.
 
 [SSM Agent 3.3.4793.0](https://github.com/aws/amazon-ssm-agent/blob/3.3.4793.0/agent/session/plugins/sessionplugin/sessionplugin.go#L110-L115)
-skips the KMS handshake for `Port` sessions even with a key configured. The bridge implements
-the handshake and pyssm rejects it. This difference applies to other session types.
-[AWS lists the supported types](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-enable-encryption.html).
+skips the KMS handshake for `Port` sessions even with a configured key. For
+[session types that use KMS](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-enable-encryption.html),
+the bridge implements the handshake and pyssm rejects it.
 
-Evidence for the KMS-enabled case in #556 comes from source review. For live validation, use a sandbox
-where KMS is already enabled. Keep shared preferences unchanged. If policy requires KMS on
-`Port` itself, resolve that constraint with the account owner before adoption.
+Source review covers the KMS-enabled case. For live validation, use a sandbox with KMS already
+enabled. If policy requires KMS on `Port` sessions, resolve that constraint with the account owner.
 
 ## Reproduce the experiment
 
-Use [`prepare_ssm_poc.py`](../../test/aws/experiments/ssm_forwarding_557/prepare_ssm_poc.py)
+Run [`prepare_ssm_poc.py`](../../test/aws/experiments/ssm_forwarding_557/prepare_ssm_poc.py)
 in a test account with the [experiment permissions](#required-permissions-of-the-caller).
 **EC2, storage and two [interface endpoints](https://aws.amazon.com/privatelink/pricing/) incur charges.**
-Keep the container until [cleanup](#6-clean-up-and-verify-deletion) succeeds. It stores resource
-IDs, the private key and the JupyterLab bundle in `~/.ai-lab-ssm-poc` (mode `0700`).
-Use one run per Region.
+Use one run per Region. Keep the container through [cleanup](#6-clean-up-and-verify-deletion).
+It holds the resource IDs, private key and JupyterLab bundle in `~/.ai-lab-ssm-poc` (mode `0700`).
 
 ### 1. Prepare the proof container
 
-Start in Bash at the repository root with a working Linux x86_64 Docker daemon.
-The commands use your existing `DOCKER_LIMA` array or the default Docker connection.
+Start in Bash at the repository root with a Linux x86_64 Docker daemon.
+Use the existing `DOCKER_LIMA` array or the default Docker connection.
 
 ```bash
 cd test/aws/experiments/ssm_forwarding_557
 declare -p DOCKER_LIMA >/dev/null 2>&1 || DOCKER_LIMA=(docker)
 ```
 
-Run the next block only when creating a new `ai-lab-ssm-557` container.
+For a new container, run this block once.
 
 ```bash
 "${DOCKER_LIMA[@]}" run -d --name ai-lab-ssm-557 python:3.12-slim-trixie sleep infinity &&
@@ -247,8 +275,8 @@ Run the next block only when creating a new `ai-lab-ssm-557` container.
 '
 ```
 
-Use a host shell where your MFA tool has exported temporary credentials. Enter the test account
-ID from the AWS Console. The array passes the three variables by name to the proof process only.
+Use a shell with temporary credentials exported by your MFA tool. Enter the test account ID
+from the AWS Console. Docker passes the variables by name to the proof process.
 
 ```bash
 read -r -p 'Expected 12-digit test account ID: ' POC_ACCOUNT
@@ -269,8 +297,7 @@ PROOF=(
 
 ### 2. Run the clean experiment
 
-Run the following block in the same shell. It checks for saved state, copies the script and
-verifies the copy before launch. The [live runs](#live-aws-proof) used
+In the same shell, copy and verify the current script. The [live runs](#live-aws-proof) used
 [revision `5af9c62`](https://github.com/exasol/ai-lab/blob/5af9c62d7fff02b8982c424ed0f95e29631642d6/test/aws/experiments/ssm_forwarding_557/prepare_ssm_poc.py)
 with SHA-256 `cb92ef4eb7886a6c5a40e9e43c7db6a62ce0072b7b282765d129225e7a00e81e`.
 The current revision updates help and filters diagnostics. It was checked offline.
@@ -290,48 +317,43 @@ The current revision updates help and filters diagnostics. It was checked offlin
 
 Expect `/tmp/ssm557-sftp.py: OK`. The `all` command runs three stages.
 
-1. `preflight` checks the tools, ports and caller account.
-2. `prepare` packages JupyterLab locally, creates the private network, IAM role, instance
-   profile and SSH key pair, then launches EC2 and waits for SSM and host fingerprints.
-3. `smoke` starts the forwards and runs the [traffic and shutdown checks](#live-aws-proof).
+1. `preflight` checks tools, ports and caller account.
+2. `prepare` packages JupyterLab, creates the private network, role, profile and key pair,
+   launches EC2 and waits for SSM and SSH fingerprints.
+3. `smoke` runs the [traffic and shutdown checks](#live-aws-proof).
 
 ### 3. Check the result
 
-Check that `all` exits 0 and the summary shows zero failures. Confirm `active sessions: []`
-and save the resource IDs privately for cleanup.
+Expect `all` to exit 0 with zero failures. Check `status` for `active sessions: []` and save
+the resource IDs for cleanup.
 
 ```bash
 "${PROOF[@]}" status "${TARGET[@]}"
 ```
 
-* **Retry a failed smoke test.** With the prepared instance online, run
-  `"${PROOF[@]}" smoke "${TARGET[@]}"`. The script reuses verified chunks.
-* **Check SSH manually.** Run `"${PROOF[@]}" forward "${TARGET[@]}"`. After `READY`, run
-  the SSH command from `status` in a second shell inside the container. Stop forwarding with Ctrl-C.
-* **Diagnose a stack failure.** Inspect **CloudFormation → Stacks → Events**.
+To retry the traffic checks on the prepared instance, run `"${PROOF[@]}" smoke "${TARGET[@]}"`.
+The script reuses verified chunks. For stack errors, check **CloudFormation → Stacks → Events**.
 
 ### 4. Verify the AWS resources
 
-| AWS Console | What to check |
+| AWS Console | Check |
 |---|---|
-| EC2 → Instances | Match the instance, profile and security group to `status`. Record the volume and network interface IDs. Compare the system log's host fingerprints with the saved fingerprints. |
-| Systems Manager → Fleet Manager | Check that the node is online and record its agent version. |
-| Systems Manager → Session Manager | Check session history and read the Region's KMS preferences. |
-| CloudTrail → Event history | Match `StartSession` and `TerminateSession` to the principal, target and time. Check the document name and the bridge reason `ai-lab #557 ssm poc`. |
+| EC2 → Instances | Match the instance, profile and security group to `status`. Compare host fingerprints with the system log. Record volume and network interface IDs. |
+| Systems Manager → Fleet Manager | Confirm the node is online and record its agent version. |
+| Systems Manager → Session Manager | Check session history and regional KMS preferences. |
+| CloudTrail → Event history | Match `StartSession` and `TerminateSession` to the principal, target and time. Check the document and bridge reason `ai-lab #557 ssm poc`. |
 
 ### 5. Reproduce the comparison
 
-Choose the target before running `compare`.
-
-* **Existing instance.** Continue with the instance from step 2 to reuse the verified upload.
-* **Fresh instance as tested.** Complete step 6, then repeat step 2 with `prepare` in place of `all`.
+For a fresh instance as tested, complete step 6 and repeat step 2 with `prepare` in place
+of `all`. To reuse the prepared instance, run the comparison directly.
 
 ```bash
 "${DOCKER_LIMA[@]}" exec ai-lab-ssm-557 python -m pip install pyssm-client==0.2.1 &&
 "${PROOF[@]}" compare "${TARGET[@]}"
 ```
 
-The comparison exits 1 if sessions remain active. Run step 6 after both success and failure.
+The comparison exits 1 if sessions remain active. Run step 6 after every outcome.
 
 ### 6. Clean up and verify deletion
 
@@ -345,19 +367,18 @@ Stop any manual forwards. Use the same container, test identity, account and Reg
 Expect `cleanup finished`, exit code 0 and `no state - nothing prepared`. On failure, keep
 the state and key, resolve the reported error and retry `cleanup`.
 
-Verify deletion against the saved IDs. Match any remaining resources by owner, run time and
-the tag `exasol:experiment=ai-lab-557-ssm-forwarding` before removing them.
+Verify deletion against the saved IDs and the tag `exasol:experiment=ai-lab-557-ssm-forwarding`.
 
 * **Session Manager** shows zero active sessions for the instance.
-* **EC2** shows the instance terminated and the volume, network interface and key pair deleted.
+* **EC2** shows the instance terminated and its volume, network interface and key pair deleted.
 * **CloudFormation** shows `DELETE_COMPLETE`. **VPC** confirms deletion of both endpoints,
   the subnet, security groups and VPC.
-* **IAM** confirms role deletion. Check the `DeleteInstanceProfile` event in
+* **IAM** confirms role deletion. Check `DeleteInstanceProfile` in
   [CloudTrail in us-east-1](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-concepts.html#cloudtrail-concepts-global-service-events).
 
 ## Required permissions of the caller
 
-Limit the following actions to disposable resources. See [#558](#assign-permissions) for production permissions.
+Limit these permissions to the experiment. See [#558](#4-define-the-caller-policy) for the AI-Lab caller policy.
 
 | Service | Operations used by the experiment |
 |---|---|
