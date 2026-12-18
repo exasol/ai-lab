@@ -71,6 +71,15 @@ The following pytest fixtures in file `test/integration/aws/conftest.py` will de
 
 See also [localstack documentation](https://docs.localstack.cloud/aws/customization/networking/external-port-range/).
 
+## SSM forwarding experiment (#557)
+
+The [experiment and runbook](../design/ssm_forwarding_557_handoff.md) compare two Python 3.12
+clients on disposable private EC2 instances without the AWS CLI or Session Manager plugin.
+Both carried verified SSH and authenticated JupyterLab traffic. Prefer `aws-ssm-bridge` 0.6.0
+for the standard port document. It passed all 44 checks. `pyssm-client` 0.2.1 left two sessions
+active after SIGINT and required separate cleanup. See the [adoption constraints](../design/ssm_forwarding_557_handoff.md#decision-and-acceptance-criteria)
+before integrating either package. This experiment runs separately from the AWS tests below.
+
 ## Executing Tests Involving AWS Resources
 
 In the AWS web interface, section IAM create an access key for CLI usage and save or download the *access key id* and the *secret access key*.

@@ -215,13 +215,21 @@ def checked_identity(sess, args: argparse.Namespace, state: dict[str, Any]) -> d
     return ident
 
 
+class ExperimentError(RuntimeError):
+    """A message written by this experiment, safe to show to the operator."""
+
+
 def aws_error(e: Exception) -> str:
-    """Keep long encoded authorization failures out of shareable results."""
-    err = getattr(e, "response", {}).get("Error", {}) if hasattr(e, "response") else {}
-    if err:
-        message = err.get("Message", "").split("Encoded authorization failure message")[0]
-        return f"{err.get('Code', type(e).__name__)}: {message[:700]}"
-    return f"{type(e).__name__}: {e}"
+    """Keep SDK messages, credential-provider stderr and signed URLs out of diagnostics."""
+    if isinstance(e, ExperimentError):
+        return str(e)
+    response = getattr(e, "response", None)
+    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+    if code in ("ExpiredToken", "ExpiredTokenException"):
+        return f"{code} - refresh the original test identity before retrying or running cleanup"
+    if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]{0,79}", code):
+        return code
+    return type(e).__name__
 
 
 def owner_from_arn(arn: str) -> str:
@@ -442,9 +450,8 @@ def prepare_network(sess, state: dict[str, Any], owner: str) -> None:
             events = cf.describe_stack_events(StackName=state["network_stack"])["StackEvents"]
             for event in events:
                 if event["ResourceStatus"] == "CREATE_FAILED":
-                    reason = event.get("ResourceStatusReason", "").split("Encoded authorization")[0]
-                    info(f"{event['LogicalResourceId']}: {reason[:400]}")
-            raise RuntimeError("network stack failed; check CloudFormation Events and run cleanup")
+                    info(f"{event['LogicalResourceId']} failed")
+            raise ExperimentError("network stack failed; check CloudFormation Events and run cleanup")
         return {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
 
     network = wait_for("private SSM endpoints", network_ready, 630, 10)
@@ -465,7 +472,7 @@ def delete_network(sess, stack_id: str) -> None:
     if stack["StackStatus"] == "DELETE_COMPLETE":
         return
     if POC_TAG not in stack.get("Tags", []):
-        raise RuntimeError("refusing to delete stack without the experiment tag")
+        raise ExperimentError("refusing to delete stack without the experiment tag")
     if stack["StackStatus"] != "DELETE_IN_PROGRESS":
         cf.delete_stack(StackName=stack["StackId"])
     info("waiting for endpoint and VPC deletion")
@@ -692,13 +699,13 @@ async def run_forwards(instance_id: str, region: str) -> int:
             try:
                 fwd = await ssm.PortForwarder.bind(f"127.0.0.1:{local}")
             except Exception as e:  # noqa: BLE001
-                print(f"ERROR cannot listen on 127.0.0.1:{local}: {type(e).__name__}: {e}", flush=True)
+                print(f"ERROR cannot listen on 127.0.0.1:{local}: {type(e).__name__}", flush=True)
                 return 2
             forwarders.append(fwd)
             sess = await mgr.start_port_forward(instance_id, remote, reason="ai-lab #557 ssm poc")
             sessions.append(sess)
             await asyncio.wait_for(sess.wait_ready(), 60)
-            print(f"FORWARD {fwd.address} -> {instance_id}:{remote} session={sess.id} "
+            print(f"FORWARD {fwd.address} -> {remote} "
                   f"encrypted={sess.is_encrypted} agent={sess.agent_version}", flush=True)
             # The Python binding returns a Future even though its stub uses async def.
             forwards.append(asyncio.ensure_future(fwd.forward(sess)))
@@ -738,7 +745,7 @@ async def run_forwards(instance_id: str, region: str) -> int:
             try:
                 await asyncio.wait_for(s.terminate(), 20)
             except Exception as e:  # noqa: BLE001
-                print(f"ERROR could not terminate session {s.id}: {type(e).__name__}", flush=True)
+                print(f"ERROR could not terminate session: {type(e).__name__}", flush=True)
                 rc = rc or 4
         await asyncio.gather(*forwards, return_exceptions=True)
         for sig in signals:
@@ -819,10 +826,20 @@ class Child:
                 if line.startswith("Port forwarding listening on 127.0.0.1:"):
                     self.lines.put("READY")
                 continue
-            print(f"      | {line.rstrip()}", flush=True)
+            # Only relay the experiment's control messages. Native logs and SDK
+            # tracebacks on the same pipe may contain tokens or stream URLs.
             line = line.strip()
-            if line.startswith("FORWARD "):
-                self.forward_kms_status.append(line.partition(" encrypted=")[2].partition(" ")[0])
+            forward = re.fullmatch(
+                r"FORWARD 127\.0\.0\.1:\d+ -> \d+ encrypted=(True|False) agent=(?:None|[\d.]+)", line)
+            if forward:
+                self.forward_kms_status.append(forward[1])
+            elif line.startswith("ERROR forwarding failed: ExpiredToken"):
+                line = "ERROR forwarding failed: ExpiredToken - refresh the original test identity"
+            elif line not in ("READY", "CLOSED") and not re.fullmatch(
+                    r"ERROR (?:cannot listen on 127\.0\.0\.1:\d+|forwarding failed|could not terminate session): \w+"
+                    r"|ERROR a forward ended unexpectedly", line):
+                continue
+            print(f"      | {line}", flush=True)
             self.lines.put(line)
         self.lines.put("<EOF>")
 
@@ -854,7 +871,7 @@ def verify_released(sess, iid: str, label: str) -> None:
         wait_for("no active SSM sessions", lambda: not active_sessions(sess, iid), 90, 5)
         check(f"{label}: no active SSM sessions", True)
     except TimeoutError:
-        check(f"{label}: no active SSM sessions", False, ", ".join(active_sessions(sess, iid)))
+        check(f"{label}: no active SSM sessions", False, "still active after 90s; run cleanup")
 
 
 def ssh_options(state: dict[str, Any], known_hosts: Path) -> list[str]:
@@ -1085,7 +1102,7 @@ def check_traffic(state: dict[str, Any]) -> None:
         r = subprocess.run(ssh_cmd(state, known_hosts, "hostname"), check=False, timeout=40,
                            capture_output=True, text=True)
         check("ssh via 127.0.0.1:10022 with per-instance HostKeyAlias", r.returncode == 0,
-              r.stdout.strip() or r.stderr.strip()[-200:])
+              f"SSH exit code {r.returncode}")
         with ThreadPoolExecutor(5) as pool:
             codes = list(pool.map(lambda _: subprocess.run(ssh_cmd(state, known_hosts, "true"),
                                                            check=False, timeout=40, capture_output=True).returncode, range(5)))
@@ -1097,7 +1114,7 @@ def check_traffic(state: dict[str, Any]) -> None:
         r = subprocess.run(ssh_cmd(state, bad, "true"), check=False, timeout=40, capture_output=True, text=True)
         rejected = r.returncode != 0 and "Host key verification failed." in r.stderr.splitlines()
         check("unexpected host key is rejected", rejected,
-              "" if rejected else f"exit code {r.returncode}: {r.stderr.strip()[-200:]}")
+              "" if rejected else f"expected host key verification error, got SSH exit code {r.returncode}")
         bad.unlink()
 
         if state.get("jupyter"):
@@ -1199,7 +1216,6 @@ def smoke_forwards(args: argparse.Namespace, sess, state: dict[str, Any]) -> boo
             check("port conflict reported clearly", bool(line and line.startswith("ERROR cannot listen")), line or "")
             rc = child.stop(signal.SIGINT)
             check("port conflict: non-zero exit", rc not in (0, None), f"exit code {rc}")
-    info("remaining checks: compare, account KMS settings and credential providers/expiry")
     return True
 
 
@@ -1255,8 +1271,8 @@ def cmd_cleanup(args: argparse.Namespace) -> bool:
             check("list sessions before terminating test instance", False, aws_error(error))
             failed = True
             sessions = []
-        for sid in sessions:
-            attempt(f"session {sid}", lambda sid=sid: ssm.terminate_session(SessionId=sid))
+        for index, sid in enumerate(sessions, 1):
+            attempt(f"session {index} of {len(sessions)}", lambda sid=sid: ssm.terminate_session(SessionId=sid))
         try:
             ec2.terminate_instances(InstanceIds=[iid])
         except ec2.exceptions.ClientError as e:
@@ -1333,7 +1349,11 @@ def main() -> int:
         p.error("choose the network and Jupyter mode at preparation time")
 
     if args.command == "forward":
-        return cmd_forward(args)
+        try:
+            return cmd_forward(args)
+        except Exception as e:  # noqa: BLE001
+            print(f"ERROR forwarding failed: {aws_error(e)}", flush=True)
+            return 1
     steps = {"preflight": [cmd_preflight], "prepare": [cmd_prepare], "smoke": [cmd_smoke], "compare": [cmd_smoke],
              "status": [cmd_status], "cleanup": [cmd_cleanup],
              "all": [cmd_preflight, cmd_prepare, cmd_smoke]}[args.command]
