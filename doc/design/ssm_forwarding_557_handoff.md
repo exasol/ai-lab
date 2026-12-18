@@ -2,8 +2,6 @@
 
 | | |
 |---|---|
-| Issue | [#557](https://github.com/exasol/ai-lab/issues/557) (part of [#556](https://github.com/exasol/ai-lab/issues/556), epic PI-7800) |
-| Branch / PR | `skyglass/feature/558-provision-ec2-for-ssm` / [#562](https://github.com/exasol/ai-lab/pull/562) |
 | Result | **aws-ssm-bridge 0.6.0 passed all 44 checks.** pyssm-client 0.2.1 passed 18 checks and failed session cleanup. |
 | Date | 2026-12-18 |
 

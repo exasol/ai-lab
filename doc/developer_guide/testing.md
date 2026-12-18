@@ -58,7 +58,7 @@ poetry run -- pytest --docker-image-notebook-test <name:version>
 
 ## Executing Tests Using AWS Localstack
 
-Some of the integration tests involving AWS services are using [Localstack](https://docs.localstack.cloud/aws/getting-started/installation/) instead of real AWS services.
+Some of the integration tests involving AWS services are using [Localstack](https://docs.localstack.cloud/aws/getting-started/) instead of real AWS services.
 
 The AI Lab tests can interact with the emulated services inside a Localstack Docker Container like with real AWS services saving time and costs for cloud resources.
 
