@@ -77,6 +77,10 @@ class AwsAccess(object):
     def aws_profile(self) -> Optional[str]:
         return self._aws_profile
 
+    @property
+    def region(self) -> Optional[str]:
+        return self._region
+
     @_log_function_start
     def create_new_ec2_key_pair(self, key_name: str, tag_value: str) -> str:
         """
@@ -233,6 +237,28 @@ class AwsAccess(object):
         if len(instances) != 1:
             raise RuntimeError(f"Unexpected number of instances in describe_instance(): {len(instances)}")
         return EC2Instance(instances[0])
+
+    @_log_function_start
+    def get_ssm_ping_status(self, instance_id: str) -> Optional[str]:
+        """
+        Returns the SSM ping status of the given EC2 instance (e.g. "Online"),
+        or None if the instance is not registered with SSM (yet).
+        :required actions: ssm:DescribeInstanceInformation
+        """
+        ssm_client = self._get_aws_client("ssm")
+        response = ssm_client.describe_instance_information(
+            Filters=[{"Key": "InstanceIds", "Values": [instance_id]}])
+        infos = response["InstanceInformationList"]
+        return infos[0]["PingStatus"] if infos else None
+
+    @_log_function_start
+    def terminate_ssm_session(self, session_id: str) -> None:
+        """
+        Terminates the given SSM session.
+        :required actions: ssm:TerminateSession
+        """
+        ssm_client = self._get_aws_client("ssm")
+        ssm_client.terminate_session(SessionId=session_id)
 
     @_log_function_start
     def create_image_from_ec2_instance(self, instance_id: str, name: str, tag_value: str, description: str) -> str:

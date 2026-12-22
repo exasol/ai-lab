@@ -71,6 +71,16 @@ jobs:
           role-session-name: github-actions-ai-lab-ci
           aws-region: ${{ vars.AWS_CI_REGION }}
 
+      # The test EC2 instance has no public IP; the tests reach it via SSM port forwarding.
+      - name: Install Session Manager Plugin
+        run: |
+          if ! command -v session-manager-plugin; then
+            curl --fail --silent --show-error --location --output /tmp/session-manager-plugin.deb \
+              https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb
+            sudo dpkg -i /tmp/session-manager-plugin.deb
+          fi
+          session-manager-plugin --version
+
       - name: Run AWS CI Tests
         run: >
           poetry run -- pytest

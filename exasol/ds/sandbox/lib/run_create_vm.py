@@ -10,6 +10,12 @@ from exasol.ds.sandbox.lib.setup_ec2.ansible_execution import (
 
 from exasol.ds.sandbox.lib.asset_id import AssetId
 from exasol.ds.sandbox.lib.aws_access.aws_access import AwsAccess
+from exasol.ds.sandbox.lib.aws_access.ssm_port_forwarding import (
+    SSH_PORT,
+    SsmPortForwarding,
+    ssh_ansible_vars,
+    wait_for_ssm_online,
+)
 from exasol.ds.sandbox.lib.config import ConfigObject
 from exasol.ds.sandbox.lib.export_vm.run_export_vm import export_vm
 from exasol.ds.sandbox.lib.export_vm.run_make_ami_public import \
@@ -24,6 +30,10 @@ from exasol.ds.sandbox.lib.setup_ec2.run_setup_ec2 import (
 from exasol.ds.sandbox.lib.setup_ec2.source_ami import AmiFinder
 
 LOG = get_status_logger(LogType.CREATE_VM)
+
+
+def _with_vars(playbook: ansible.Playbook, extra_vars: dict) -> ansible.Playbook:
+    return ansible.Playbook(playbook.file, {**playbook.vars, **extra_vars})
 
 
 def run_create_vm(
@@ -68,22 +78,27 @@ def run_create_vm(
                 f"Status is {ec2_instance.state_name}"
             )
 
-        # Wait for the EC-2 instance to become ready.
-        time.sleep(configuration.time_to_wait_for_polling)
+        # The instance has no public IP address. Ansible connects through
+        # SSM port forwarding.
+        wait_for_ssm_online(aws_access, ec2_instance.id)
+        with SsmPortForwarding(aws_access, ec2_instance.id, SSH_PORT) as ssh_port:
+            # Wait for the EC-2 instance to become ready.
+            time.sleep(configuration.time_to_wait_for_polling)
 
-        host_name = ec2_instance.public_dns_name
-        run_install_dependencies(
-            configuration,
-            (ansible.Host(host_name, key_file_location),),
-            playbook,
-            ansible_repositories,
-        )
-        run_reset_password(
-            default_password,
-            (ansible.Host(host_name, key_file_location),),
-            reset_password_playbook,
-            ansible_repositories,
-        )
+            host = ansible.Host(ec2_instance.id, key_file_location)
+            ssh_vars = ssh_ansible_vars(ssh_port)
+            run_install_dependencies(
+                configuration,
+                (host,),
+                _with_vars(playbook, ssh_vars),
+                ansible_repositories,
+            )
+            run_reset_password(
+                default_password,
+                (host,),
+                _with_vars(reset_password_playbook, ssh_vars),
+                ansible_repositories,
+            )
         export_vm(
             aws_access,
             ec2_instance.id,
