@@ -27,8 +27,11 @@ Resources:
           ImageId: {{ami_id}}
           KeyName: {{key_name}}
           InstanceType: {{instance_type}}
-          SecurityGroups:
-          - !Ref Ec2SecurityGroup
+          NetworkInterfaces:
+            - DeviceIndex: "0"
+              AssociatePublicIpAddress: false
+              GroupSet:
+                - !GetAtt Ec2SecurityGroup.GroupId
           BlockDeviceMappings:
           -
             DeviceName: /dev/sda1
