@@ -114,7 +114,9 @@ its own VPC with a private subnet and a NAT gateway, and an instance profile for
 the AWS CI tests reach SSH and JupyterLab through SSM port forwarding, which requires the AWS CLI and the
 [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
 The CI role needs these additional permissions. CloudFormation names the IAM role and instance profile after the stack,
-which starts with `stack-`.
+which starts with `stack-`. The CI role may attach only `AmazonSSMManagedInstanceCore` to these roles and pass them
+only to EC2. It may start sessions only with the port forwarding document on instances tagged
+`exasol:project=DataScienceSandbox`, and terminate only its own sessions.
 
 ```json
 {
@@ -165,14 +167,11 @@ which starts with `stack-`.
         "iam:GetRole",
         "iam:TagRole",
         "iam:UntagRole",
-        "iam:AttachRolePolicy",
-        "iam:DetachRolePolicy",
         "iam:CreateInstanceProfile",
         "iam:DeleteInstanceProfile",
         "iam:GetInstanceProfile",
         "iam:AddRoleToInstanceProfile",
-        "iam:RemoveRoleFromInstanceProfile",
-        "iam:PassRole"
+        "iam:RemoveRoleFromInstanceProfile"
       ],
       "Resource": [
         "arn:aws:iam::*:role/stack-*",
@@ -180,14 +179,66 @@ which starts with `stack-`.
       ]
     },
     {
-      "Sid": "SsmPortForwarding",
+      "Sid": "AttachOnlySsmManagedInstanceCore",
       "Effect": "Allow",
       "Action": [
-        "ssm:DescribeInstanceInformation",
-        "ssm:StartSession",
-        "ssm:TerminateSession"
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy"
       ],
+      "Resource": "arn:aws:iam::*:role/stack-*",
+      "Condition": {
+        "ArnEquals": {
+          "iam:PolicyARN": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+        }
+      }
+    },
+    {
+      "Sid": "PassRoleOnlyToEc2",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::*:role/stack-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PassedToService": "ec2.amazonaws.com"
+        }
+      }
+    },
+    {
+      "Sid": "SsmReadiness",
+      "Effect": "Allow",
+      "Action": "ssm:DescribeInstanceInformation",
       "Resource": "*"
+    },
+    {
+      "Sid": "SsmStartSessionOnAiLabInstances",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": "arn:aws:ec2:*:*:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "ssm:resourceTag/exasol:project": "DataScienceSandbox"
+        },
+        "BoolIfExists": {
+          "ssm:SessionDocumentAccessCheck": "true"
+        }
+      }
+    },
+    {
+      "Sid": "SsmStartSessionWithPortForwardingDocument",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": "arn:aws:ssm:*::document/AWS-StartPortForwardingSession"
+    },
+    {
+      "Sid": "SsmTerminateOwnSessions",
+      "Effect": "Allow",
+      "Action": "ssm:TerminateSession",
+      "Resource": "arn:aws:ssm:*:*:session/*",
+      "Condition": {
+        "StringLike": {
+          "ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}"
+        }
+      }
     }
   ]
 }
