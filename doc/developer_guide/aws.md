@@ -73,6 +73,7 @@ Shared permissions used by AWS CI and release:
         "cloudformation:ListStackResources",
         "cloudformation:ListStacks",
         "cloudformation:DescribeStacks",
+        "cloudformation:DescribeStackEvents",
         "cloudformation:DeleteStack",
         "ec2:RunInstances",
         "ec2:CreateKeyPair",

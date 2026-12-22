@@ -130,8 +130,27 @@ class AwsAccess(object):
             cfn_deployer.wait_for_execute(stack_name=stack_name, changeset_type=result.changeset_type)
         except Exception as e:
             LOG.error(f"Error executing changeset for cloud formation template: {e}")
+            self._log_failed_stack_events(cloud_client, stack_name)
             LOG.error(f"Run 'aws cloudformation describe-stack-events --stack-name {stack_name}' to get details.")
             raise e
+
+    @staticmethod
+    def _log_failed_stack_events(cloud_client, stack_name: str) -> None:
+        """
+        Logs the reasons of failed stack events, so that CI logs show why a
+        stack failed.
+        :required actions: cloudformation:DescribeStackEvents
+        """
+        try:
+            events = cloud_client.describe_stack_events(StackName=stack_name)["StackEvents"]
+        except Exception as e:
+            LOG.error(f"Could not read the events of stack {stack_name}: {e}")
+            return
+        for event in reversed(events):
+            if "FAILED" in event.get("ResourceStatus", ""):
+                LOG.error(
+                    f"Stack event: {event.get('LogicalResourceId')} ({event.get('ResourceType')})"
+                    f" {event.get('ResourceStatus')}: {event.get('ResourceStatusReason')}")
 
     def read_secret_arn(self, physical_resource_id: str):
         """"
