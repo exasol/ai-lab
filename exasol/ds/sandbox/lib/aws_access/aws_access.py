@@ -77,6 +77,10 @@ class AwsAccess(object):
     def aws_profile(self) -> Optional[str]:
         return self._aws_profile
 
+    @property
+    def region(self) -> Optional[str]:
+        return self._region
+
     @_log_function_start
     def create_new_ec2_key_pair(self, key_name: str, tag_value: str) -> str:
         """
@@ -126,8 +130,27 @@ class AwsAccess(object):
             cfn_deployer.wait_for_execute(stack_name=stack_name, changeset_type=result.changeset_type)
         except Exception as e:
             LOG.error(f"Error executing changeset for cloud formation template: {e}")
+            self._log_failed_stack_events(cloud_client, stack_name)
             LOG.error(f"Run 'aws cloudformation describe-stack-events --stack-name {stack_name}' to get details.")
             raise e
+
+    @staticmethod
+    def _log_failed_stack_events(cloud_client, stack_name: str) -> None:
+        """
+        Logs the reasons of failed stack events, so that CI logs show why a
+        stack failed.
+        :required actions: cloudformation:DescribeStackEvents
+        """
+        try:
+            events = cloud_client.describe_stack_events(StackName=stack_name)["StackEvents"]
+        except Exception as e:
+            LOG.error(f"Could not read the events of stack {stack_name}: {e}")
+            return
+        for event in reversed(events):
+            if "FAILED" in event.get("ResourceStatus", ""):
+                LOG.error(
+                    f"Stack event: {event.get('LogicalResourceId')} ({event.get('ResourceType')})"
+                    f" {event.get('ResourceStatus')}: {event.get('ResourceStatusReason')}")
 
     def read_secret_arn(self, physical_resource_id: str):
         """"
@@ -233,6 +256,28 @@ class AwsAccess(object):
         if len(instances) != 1:
             raise RuntimeError(f"Unexpected number of instances in describe_instance(): {len(instances)}")
         return EC2Instance(instances[0])
+
+    @_log_function_start
+    def get_ssm_ping_status(self, instance_id: str) -> Optional[str]:
+        """
+        Returns the SSM ping status of the given EC2 instance (e.g. "Online"),
+        or None if the instance is not registered with SSM (yet).
+        :required actions: ssm:DescribeInstanceInformation
+        """
+        ssm_client = self._get_aws_client("ssm")
+        response = ssm_client.describe_instance_information(
+            Filters=[{"Key": "InstanceIds", "Values": [instance_id]}])
+        infos = response["InstanceInformationList"]
+        return infos[0]["PingStatus"] if infos else None
+
+    @_log_function_start
+    def terminate_ssm_session(self, session_id: str) -> None:
+        """
+        Terminates the given SSM session.
+        :required actions: ssm:TerminateSession
+        """
+        ssm_client = self._get_aws_client("ssm")
+        ssm_client.terminate_session(SessionId=session_id)
 
     @_log_function_start
     def create_image_from_ec2_instance(self, instance_id: str, name: str, tag_value: str, description: str) -> str:

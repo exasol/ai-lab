@@ -1,18 +1,21 @@
+# The EC2 instance has no public IP address: an organisation service control
+# policy denies ec2:RunInstances for network interfaces with a public IP.
+# The instance runs in a private subnet of a dedicated VPC, reaches the internet
+# (packages, SSM) through a NAT gateway, and accepts no inbound connections.
+# Clients reach SSH and JupyterLab through AWS Systems Manager port forwarding.
+Conditions:
+  # LocalStack, used by the integration tests, always uses account 000000000000
+  # and cannot resolve !GetAtt of an EIP's AllocationId, which the NAT gateway
+  # needs. Real AWS accounts never have this ID.
+  NotLocalStack: !Not [!Equals [!Ref "AWS::AccountId", "000000000000"]]
+
 Resources:
-  Ec2SecurityGroup:
-    Type: AWS::EC2::SecurityGroup
+  Vpc:
+    Type: AWS::EC2::VPC
     Properties:
-      GroupDescription: EC2 Instance access
-      SecurityGroupIngress:
-        - CidrIp: 0.0.0.0/0
-          FromPort: 22
-          IpProtocol: tcp
-          ToPort: 22
-        - CidrIp: 0.0.0.0/0
-          # literal value to be replaced by variable in ticket #140
-          FromPort: 49494
-          IpProtocol: tcp
-          ToPort: 49494
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
       Tags:
         - Key: "exasol:project"
           Value: "DataScienceSandbox"
@@ -21,14 +24,191 @@ Resources:
         - Key: {{trace_tag}}
           Value: {{trace_tag_value}}
 
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    Condition: NotLocalStack
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: NotLocalStack
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Condition: NotLocalStack
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  Ec2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EC2 Instance without inbound access, reached via SSM
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  SsmInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Tags:
+        - Key: "exasol:project"
+          Value: "DataScienceSandbox"
+        - Key: "exasol:owner"
+          Value: {{user_name}}
+        - Key: {{trace_tag}}
+          Value: {{trace_tag_value}}
+
+  SsmInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref SsmInstanceRole
+
   EC2Instance:
       Type: AWS::EC2::Instance
+      # The SSM agent and Ansible need outbound internet access from the first boot.
+      # The Ref in Metadata makes the instance wait for the NAT route, which
+      # does not exist in LocalStack, see condition NotLocalStack.
+      DependsOn: PrivateSubnetRouteTableAssociation
+      Metadata:
+        PrivateRoute: !If [NotLocalStack, !Ref PrivateRoute, !Ref "AWS::NoValue"]
       Properties:
           ImageId: {{ami_id}}
           KeyName: {{key_name}}
           InstanceType: {{instance_type}}
-          SecurityGroups:
-          - !Ref Ec2SecurityGroup
+          IamInstanceProfile: !Ref SsmInstanceProfile
+          NetworkInterfaces:
+            - DeviceIndex: "0"
+              SubnetId: !Ref PrivateSubnet
+              AssociatePublicIpAddress: false
+              GroupSet:
+                - !GetAtt Ec2SecurityGroup.GroupId
           BlockDeviceMappings:
           -
             DeviceName: /dev/sda1
@@ -41,4 +221,3 @@ Resources:
               Value: {{user_name}}
             - Key: {{trace_tag}}
               Value: {{trace_tag_value}}
-

@@ -13,6 +13,13 @@ from invoke import Responder
 
 from exasol.ds.sandbox.lib.asset_id import AssetId
 from exasol.ds.sandbox.lib.aws_access.aws_access import AwsAccess
+from exasol.ds.sandbox.lib.aws_access.ssm_port_forwarding import (
+    JUPYTER_PORT,
+    LOCALHOST,
+    SSH_PORT,
+    SsmPortForwarding,
+    wait_for_ssm_online,
+)
 from exasol.ds.sandbox.lib.config import default_config_object, AI_LAB_VERSION
 from exasol.ds.sandbox.lib.run_create_vm import run_create_vm
 from exasol.ds.sandbox.lib.setup_ec2.run_setup_ec2 import run_lifecycle_for_ec2, \
@@ -20,6 +27,7 @@ from exasol.ds.sandbox.lib.setup_ec2.run_setup_ec2 import run_lifecycle_for_ec2,
 
 import string
 import random
+from dataclasses import dataclass
 
 from exasol.ds.sandbox.lib.tags import DEFAULT_TAG_KEY
 
@@ -28,8 +36,24 @@ def generate_random_password(length) -> str:
     return ''.join(random.sample(string.ascii_letters, length))
 
 
-def change_password(host: str, user: str, curr_pass: str, new_password: str) -> None:
-    with fabric.Connection(host, user=user,
+@dataclass(frozen=True)
+class Ec2Access:
+    """
+    The EC2 instance has no public IP address. SSH and JupyterLab are
+    reachable on localhost through SSM port forwarding.
+    """
+    ssh_port: int
+    jupyter_port: int
+    password: str
+    old_password: str
+
+    def connection(self, password: str) -> fabric.Connection:
+        return fabric.Connection(LOCALHOST, port=self.ssh_port, user='ubuntu',
+                                 connect_kwargs={"password": password})
+
+
+def change_password(port: int, user: str, curr_pass: str, new_password: str) -> None:
+    with fabric.Connection(LOCALHOST, port=port, user=user,
                            connect_kwargs={"password": curr_pass}) as con:
         prompts = ((r"Current password: ", f"{curr_pass}\n"),
                    (r"New password: ", f"{new_password}\n"),
@@ -108,10 +132,13 @@ def new_ec2_from_ami(test_ec2_instance_type):
                 time.sleep(10)
                 status = aws_access.get_instance_status(ec2_instance.id)
             assert status.ok
-            time.sleep(10)
-            change_password(host=ec2_instance.public_dns_name, user='ubuntu',
-                            curr_pass=default_password, new_password=new_password)
-            yield ec2_instance.public_dns_name, new_password, default_password
+            wait_for_ssm_online(aws_access, ec2_instance.id)
+            with SsmPortForwarding(aws_access, ec2_instance.id, SSH_PORT) as ssh_port, \
+                    SsmPortForwarding(aws_access, ec2_instance.id, JUPYTER_PORT) as jupyter_port:
+                time.sleep(10)
+                change_password(port=ssh_port, user='ubuntu',
+                                curr_pass=default_password, new_password=new_password)
+                yield Ec2Access(ssh_port, jupyter_port, new_password, default_password)
     finally:
         # Cleanup: We need to unregister the AMI and the snapshot
         # (the rest was removed automatically by deleting the cloudformation stack)
@@ -125,13 +152,13 @@ def new_ec2_from_ami(test_ec2_instance_type):
 
 @pytest.mark.skipif(os.environ.get('DSS_RUN_CI_TEST') != 'true',
                     reason="CI test need to be activated by env variable DSS_RUN_CI_TEST")
-def test_jupyter_with_ec2_based_on_new_ami(new_ec2_from_ami, jupyter_port):
+def test_jupyter_with_ec2_based_on_new_ami(new_ec2_from_ami):
     """
     This test validates that Jupyterlab is correctly working on the EC-2 instance, which was launched from the
     newly created AMI.
     """
-    ec2_instance, password, _ = new_ec2_from_ami
-    http_conn = requests.get(f"http://{ec2_instance}:{jupyter_port}/lab")
+    ec2 = new_ec2_from_ami
+    http_conn = requests.get(f"http://{LOCALHOST}:{ec2.jupyter_port}/lab")
     assert http_conn.status_code == 200
 
 
@@ -142,14 +169,12 @@ def test_password_changed_on_new_ami(new_ec2_from_ami):
     This test validates that the password has been changed by trying to login via ssh using the old password
     (which must fail) and by using the new password (which must succeed).
     """
-    ec2_instance, password, old_password = new_ec2_from_ami
+    ec2 = new_ec2_from_ami
     with pytest.raises(paramiko.ssh_exception.AuthenticationException):
-        with fabric.Connection(ec2_instance, user='ubuntu',
-                               connect_kwargs={"password": old_password}) as con:
+        with ec2.connection(ec2.old_password) as con:
             con.run("uname")
 
-    with fabric.Connection(ec2_instance, user='ubuntu',
-                           connect_kwargs={"password": password}) as con:
+    with ec2.connection(ec2.password) as con:
         con.run("uname")
 
 
@@ -159,21 +184,19 @@ def test_jupyter_password_message_shown(new_ec2_from_ami):
     """
     This test validates that the motd password message for Jupyterlab is working as expected.
     """
-    ec2_instance, password, old_password = new_ec2_from_ami
+    ec2 = new_ec2_from_ami
 
     motd_message_watermark = "/bin/jupyter server password"
 
     # 1. Initially the jupyter password message is expected to appear in the welcome message
-    with fabric.Connection(ec2_instance, user='ubuntu',
-                           connect_kwargs={"password": password}) as con:
+    with ec2.connection(ec2.password) as con:
         result = con.run("cat /var/run/motd.dynamic")
         assert result.ok
         assert motd_message_watermark in result.stdout
 
     # 2. Now we create a new password for jupyterlab
     random_jupyter_password = generate_random_password(12)
-    with fabric.Connection(ec2_instance, user='ubuntu',
-                           connect_kwargs={"password": password}) as con:
+    with ec2.connection(ec2.password) as con:
         prompts = ((r"Enter password: ", f"{random_jupyter_password}\n"),
                    (r"Verify password: ", f"{random_jupyter_password}\n"))
         responders = [Responder(pattern=prompt, response=response) for prompt, response in prompts]
@@ -183,8 +206,7 @@ def test_jupyter_password_message_shown(new_ec2_from_ami):
         assert res.ok
 
     # 3. On the next login, the update message for the Jupyter password must not appear!
-    with fabric.Connection(ec2_instance, user='ubuntu',
-                           connect_kwargs={"password": password}) as con:
+    with ec2.connection(ec2.password) as con:
         result = con.run("cat /var/run/motd.dynamic")
         assert result.ok
         assert motd_message_watermark not in result.stdout
