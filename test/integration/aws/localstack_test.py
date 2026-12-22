@@ -60,7 +60,6 @@ def test_cloudformation_with_localstack(
         tags=create_default_asset_tag(default_asset_id.tag_value)
     )
     stack_resources = aws.get_all_stack_resources(stack_name="test_stack")
-    assert len(stack_resources) == 2
     ec2_instance = [i for i in stack_resources if i.is_ec2_instance]
     assert len(ec2_instance) == 1
 

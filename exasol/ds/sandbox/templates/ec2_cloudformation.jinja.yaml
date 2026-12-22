@@ -192,8 +192,12 @@ Resources:
 
   EC2Instance:
       Type: AWS::EC2::Instance
-      # The SSM agent retries until the NAT route works. Ansible waits until the
-      # instance is online in SSM, see wait_for_ssm_online().
+      # The SSM agent and Ansible need outbound internet access from the first boot.
+      # The Ref in Metadata makes the instance wait for the NAT route, which
+      # does not exist in LocalStack, see condition NotLocalStack.
+      DependsOn: PrivateSubnetRouteTableAssociation
+      Metadata:
+        PrivateRoute: !If [NotLocalStack, !Ref PrivateRoute, !Ref "AWS::NoValue"]
       Properties:
           ImageId: {{ami_id}}
           KeyName: {{key_name}}
